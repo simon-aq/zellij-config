@@ -18,5 +18,7 @@ keybinds {
         bind "Alt Down" { MoveFocus "Down"; }
         bind "Ctrl Alt Right" { GoToNextTab; }
         bind "Ctrl Alt Left" { GoToPreviousTab; }
+        // Attention inbox (Zellij 0.46+): every pane, in every session, that needs you.
+        bind "Alt i" { ToggleSessionCard; }
     }
 }
