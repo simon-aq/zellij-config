@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["core", "plugin"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/simon-aq/zellij-config"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

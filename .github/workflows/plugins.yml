@@ -1,0 +1,43 @@
+name: plugins
+
+on:
+  push:
+    branches: [main]
+    tags: ["agents-sidebar-v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  agents-sidebar:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: plugins/agents-sidebar
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust with the WebAssembly target
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-wasip1
+          rustup default stable
+      - name: Test the core logic
+        run: cargo test -p agents-core
+      - name: Build the plugin
+        run: |
+          cargo build --release -p agents-sidebar --target wasm32-wasip1
+          cp target/wasm32-wasip1/release/agents-sidebar.wasm .
+          sha256sum agents-sidebar.wasm > agents-sidebar.wasm.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agents-sidebar
+          path: |
+            plugins/agents-sidebar/agents-sidebar.wasm
+            plugins/agents-sidebar/agents-sidebar.wasm.sha256
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/agents-sidebar-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" agents-sidebar.wasm agents-sidebar.wasm.sha256 \
+            --title "$GITHUB_REF_NAME" --notes "Zellij agents sidebar plugin. Requires Zellij 0.46."

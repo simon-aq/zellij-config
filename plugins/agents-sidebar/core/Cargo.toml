@@ -1,0 +1,10 @@
+[package]
+name = "agents-core"
+description = "What the agents sidebar shows: row order, ages and layout. No Zellij types, so it is tested on the host."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+unicode-width = "0.2"

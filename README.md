@@ -8,8 +8,9 @@ Zellij starts **locked**, so every key reaches the agent or editor; moving betwe
 panes and tabs still works without unlocking.
 
 The second idea: with several agents running, what matters is which one needs me.
-Every tab shows what its agents are doing, and the bar counts what needs me across
-all sessions. Claude Code reports its own state to Zellij, so this needs no hooks.
+A sidebar lists every agent in every session, what needs me first, with how long ago
+each one last changed; every tab carries the state of its agents. Claude Code reports
+its own state to Zellij, so none of this needs hooks.
 
 ![Tabs marked by agent state, the count of what needs me, and the attention inbox](docs/screenshot.png)
 
@@ -18,8 +19,10 @@ all sessions. Claude Code reports its own state to Zellij, so this needs no hook
 | File | What it does |
 |---|---|
 | `config.kdl` | Locked by default, Catppuccin Mocha theme, `Alt+arrows` between panes, `Ctrl+Alt+←/→` between tabs, `Alt+i` attention inbox |
-| `layouts/agents.kdl` | Default layout: Zellij's own bar on top, with agent-state markers on every tab |
-| `install.sh` | Links this folder as `~/.config/zellij` |
+| `layouts/agents.kdl` | Default layout: the agents sidebar on the left, Zellij's own bar on top with agent-state markers on every tab |
+| `plugins/agents-sidebar/` | The agents sidebar, a Zellij plugin in Rust compiled to WebAssembly ([below](#the-agents-sidebar)) |
+| `flake.nix` | Nix dev shell: Rust with the `wasm32-wasip1` target, and Zellij 0.46 |
+| `install.sh` | Links this folder as `~/.config/zellij` and installs the sidebar |
 
 The bar:
 
@@ -27,6 +30,43 @@ The bar:
   carries a marker for its agents: `●` needs you, `◐` working, `✓` done
 - **right**: what needs you across every session, for example `● 1 need you · 1 running`.
   Click it or press `Alt+i` for the attention inbox; `Enter` on an item jumps to that pane
+
+## The agents sidebar
+
+One row per coding agent, in every Zellij session on the machine:
+
+```text
+ agents                        ● 2
+
+ ●       work · api           now
+ ●     client · billing       12m
+ ⠸       work · web           now
+ ✓       work · docs           3h
+ ○       side · bash           2d
+```
+
+- **icon**: `●` needs you, `✗` failed, a spinner while working, `✓` done, `○` idle
+- **order**: what needs you first, then by most recent change
+- **age**: time since the agent last reported or changed state
+- **jump**: click a row, or focus the sidebar (`Alt+←`) and press `Enter`; it switches
+  session when the agent runs in another one
+
+How it works: Zellij 0.46 tracks the state each program reports through OSC 7501. The
+plugin reads the panes of the current session (idle agents included) and Zellij's
+cross-session attention list for the others (Zellij does not share idle state across
+sessions, so idle agents show only for the current session). No agent hooks, no daemon.
+
+The row logic (order, ages, centring) lives in `plugins/agents-sidebar/core`, apart from
+the Zellij bindings, and is unit-tested on the host: `cargo test -p agents-core`.
+
+Options, set on the plugin in a layout:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `now_label` | `now` | Text for "changed less than a minute ago" |
+
+Build it yourself: `plugins/agents-sidebar/build.sh` (uses the Nix dev shell when Nix is
+installed, otherwise a Rust toolchain with `rustup target add wasm32-wasip1`).
 
 ## Install
 
@@ -57,9 +97,7 @@ Once unlocked, the usual Zellij modes apply: `p` panes, `t` tabs, `n` resize, `s
 
 ## Roadmap
 
-- An agents sidebar plugin (Rust, WebAssembly): a pinned panel with one row per coding agent
-  across all sessions, its state and the time since it last changed, built on Zellij 0.46's
-  attention events, so it needs no agent hooks.
+- A key that jumps to the agent that has waited longest for you.
 
 ## License
 
