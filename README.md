@@ -81,7 +81,10 @@ cd zellij-config
 zellij
 ```
 
-An existing `~/.config/zellij` is moved aside, never deleted.
+`install.sh` downloads the sidebar from this repo's releases (pinned version, sha256
+checked) and links this folder as `~/.config/zellij`; an existing one is moved aside, never
+deleted. On the first start Zellij asks whether the sidebar may read its state and switch
+panes: press `y`.
 
 ## Keys
 
