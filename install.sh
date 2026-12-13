@@ -11,10 +11,11 @@ here="$(cd "$(dirname "$0")" && pwd)"
 plugins="$HOME/.local/share/zellij/plugins"
 target="$HOME/.config/zellij"
 
-mkdir -p "$plugins"
+mkdir -p "$plugins" "$(dirname "$target")"
 tmp="$(mktemp)"
 curl -fsSL -o "$tmp" "https://github.com/dj95/zjstatus/releases/download/$ZJSTATUS_VERSION/zjstatus.wasm"
 echo "$ZJSTATUS_SHA256  $tmp" | sha256sum -c --quiet -
+chmod 644 "$tmp"
 mv "$tmp" "$plugins/zjstatus.wasm"
 echo "zjstatus $ZJSTATUS_VERSION -> $plugins/zjstatus.wasm"
 
