@@ -9,9 +9,10 @@
 //!   tab running an agent is named after it (`core: claude-usage` names it claude-usage);
 //! - a tab with child tasks (agents in floating panes of the tab, as `zj-task --child` opens
 //!   them) gets `▾N` after its name, coloured by what they add up to: amber when one needs you,
-//!   red when one failed, grey while they work, green when they are done. Hover or click it to
-//!   list them in the bar; click one to show it floating over the tab; click the tab again to
-//!   hide it and be back on the parent;
+//!   red when one failed, grey while they work, green when they are done. Click it for a menu
+//!   of them (Zellij's own, under the pointer: nothing moves; Esc or a click elsewhere closes
+//!   it); pick one to show it floating over the tab. A ✕ on its top-right corner, a click
+//!   outside it, or a click on the current tab hides it again, back on the parent;
 //! - on the right: how many agents need you or failed, across every session; the input mode,
 //!   only while it is not the default locked mode; the session name; and a badge with the
 //!   machine's name, so it is always clear which server this is.
@@ -23,6 +24,7 @@
 //!   host_label       "my-server"         badge text; no badge when empty
 //!   needs_you_label  "need you"
 //!   failed_label     "failed"
+//!   role             "close"             internal: this instance is the ✕ of a shown child
 
 use std::collections::BTreeMap;
 
@@ -54,10 +56,10 @@ const TAB_PAD: usize = 2;
 const TAB_GAP: usize = 1;
 /// Columns of the + button that opens a new tab.
 const PLUS_COLS: usize = 2 * TAB_PAD + 1;
-/// Longest name a child task shows in the bar.
-const CHILD_NAME_COLS: usize = 18;
-/// Seconds a list opened by hovering stays after the pointer last moved over it.
-const HOVER_SECS: f64 = 3.0;
+/// Longest name a child task shows in its menu.
+const CHILD_NAME_COLS: usize = 40;
+/// Columns of the ✕ on a shown child.
+const CLOSE_COLS: usize = 5;
 
 fn fg((r, g, b): Rgb) -> String {
     format!("\u{1b}[38;2;{r};{g};{b}m")
@@ -136,17 +138,48 @@ fn state_colour(state: State) -> Rgb {
     }
 }
 
-/// The `▾N` block after a tab with children (`▴N` while their list is open).
-fn fold_label(count: usize, open: bool) -> String {
-    format!(" {}{count} ", if open { '▴' } else { '▾' })
+/// The `▾N` block after a tab with children.
+fn fold_label(count: usize) -> String {
+    format!(" ▾{count} ")
 }
 
-fn child_label(child: &Child) -> String {
+fn menu_label(child: &Child) -> String {
     format!(
-        " {} {} ",
+        "{} {}",
         child.state.icon(),
         truncate(&child.name, CHILD_NAME_COLS)
     )
+}
+
+/// Whether a pane is a child task: an agent (its program reports a state) floating in a tab.
+fn is_child(pane: &PaneInfo) -> bool {
+    !pane.is_plugin
+        && !pane.exited
+        && pane.is_floating
+        && pane.program_status.iter().any(|r| r.is_root())
+}
+
+/// The child a ✕ belongs to, among a tab's panes: the focused one, else the newest.
+fn shown_child(panes: &[PaneInfo]) -> Option<&PaneInfo> {
+    let mut children = panes.iter().filter(|p| is_child(p));
+    let newest = children.clone().max_by_key(|p| p.id);
+    children.find(|p| p.is_focused).or(newest)
+}
+
+/// Where a child's ✕ goes: on its frame's top line, at the right end (over Zellij's PIN mark),
+/// pinned above it and borderless.
+fn close_coordinates(child: &PaneInfo) -> Option<(usize, usize, FloatingPaneCoordinates)> {
+    let x = (child.pane_x + child.pane_columns).checked_sub(CLOSE_COLS + 1)?;
+    let y = child.pane_y;
+    let coordinates = FloatingPaneCoordinates::new(
+        Some(x.to_string()),
+        Some(y.to_string()),
+        Some(CLOSE_COLS.to_string()),
+        Some("1".to_owned()),
+        Some(true),
+        Some(true),
+    )?;
+    Some((x, y, coordinates))
 }
 
 /// The marker a tab gets, if its agent needs something from you.
@@ -185,16 +218,18 @@ struct TopBar {
     panes: PaneManifest,
     /// Tab names already asked for, by tab position.
     asked: BTreeMap<usize, String>,
-    /// The tab (position) whose children are listed in the bar, if any.
-    expanded: Option<usize>,
-    /// Whether that list was opened with a click (it stays) or by hovering (it goes).
-    pinned: bool,
-    /// Whether the pointer moved over the list since the last timer.
-    hovered: bool,
     /// Columns of each `▾N` block when last drawn, `(start, end, tab position)`.
     folds: Vec<(usize, usize, usize)>,
-    /// Columns of each listed child when last drawn, `(start, end, tab position, pane id)`.
-    chips: Vec<(usize, usize, usize, u32)>,
+    /// The children menu waiting for an answer: the prompt's id and the tab's position.
+    menu: Option<(u64, usize)>,
+    /// Position of the tab this instance sits in.
+    own_tab: Option<usize>,
+    /// A ✕ was asked for in this tab and has not shown up in the panes yet.
+    close_asked: bool,
+    /// This instance is the ✕ of a shown child (configuration role "close"), not a bar.
+    is_close: bool,
+    /// Where this ✕ was last moved to.
+    close_at: Option<(usize, usize)>,
 }
 
 register_plugin!(TopBar);
@@ -214,10 +249,20 @@ impl ZellijPlugin for TopBar {
         self.host_label = get("host_label", "");
         self.needs_you_label = get("needs_you_label", "need you");
         self.failed_label = get("failed_label", "failed");
+        self.is_close = get("role", "") == "close";
         request_permission(&[
             PermissionType::ReadApplicationState,
             PermissionType::ChangeApplicationState,
+            PermissionType::OpenTerminalsOrPlugins,
         ]);
+        if self.is_close {
+            subscribe(&[
+                EventType::PermissionRequestResult,
+                EventType::PaneUpdate,
+                EventType::Mouse,
+            ]);
+            return;
+        }
         subscribe(&[
             EventType::PermissionRequestResult,
             EventType::ModeUpdate,
@@ -225,11 +270,14 @@ impl ZellijPlugin for TopBar {
             EventType::GlobalAttentionUpdate,
             EventType::PaneUpdate,
             EventType::Mouse,
-            EventType::Timer,
+            EventType::PromptResult,
         ]);
     }
 
     fn update(&mut self, event: Event) -> bool {
+        if self.is_close {
+            return self.close_update(event);
+        }
         match event {
             Event::PermissionRequestResult(PermissionStatus::Granted) => {
                 set_selectable(false);
@@ -243,6 +291,7 @@ impl ZellijPlugin for TopBar {
             Event::TabUpdate(tabs) => {
                 self.tabs = tabs;
                 self.name_tabs();
+                self.ensure_close();
                 true
             }
             Event::PaneUpdate(panes) => {
@@ -255,8 +304,15 @@ impl ZellijPlugin for TopBar {
                         .find(|p| p.is_plugin && p.id == me)
                         .and_then(|p| p.plugin_url.clone());
                 }
+                self.own_tab = panes.panes.iter().find_map(|(position, panes)| {
+                    panes
+                        .iter()
+                        .any(|p| p.is_plugin && p.id == me)
+                        .then_some(*position)
+                });
                 self.panes = panes;
                 self.name_tabs();
+                self.ensure_close();
                 // Children come and go, and change state, only through pane updates.
                 true
             }
@@ -270,16 +326,27 @@ impl ZellijPlugin for TopBar {
             {
                 self.click(column)
             }
-            Event::Mouse(Mouse::Hover(row, column)) => {
-                let in_band = usize::try_from(row).is_ok_and(|r| r < self.band_rows);
-                self.hover(in_band.then_some(column))
+            Event::PromptResult(id, result) => {
+                if let Some((_, position)) = self.menu.filter(|(m, _)| *m == id) {
+                    self.menu = None;
+                    if let PromptResult::Answered(PromptValue::Choice(value)) = result {
+                        if let Ok(pane) = value.parse() {
+                            self.show_child(position, pane);
+                        }
+                    }
+                }
+                false
             }
-            Event::Timer(_) => self.hover_timer(),
             _ => false,
         }
     }
 
     fn render(&mut self, rows: usize, cols: usize) {
+        if self.is_close {
+            let label = format!("{:^cols$}", "✕");
+            print!("{}{}{BOLD}{label}{RESET}", bg(RED), fg(CRUST));
+            return;
+        }
         self.rows = rows.max(1);
         // Tabs on the left, starting right after the sidebar's edge line; on the right, what
         // needs you, the mode (only when not locked), the session and the machine's badge.
@@ -312,29 +379,16 @@ impl ZellijPlugin for TopBar {
         let tabs: Vec<&TabInfo> = self.tabs.iter().collect();
         let names: Vec<&str> = tabs.iter().map(|t| t.name.as_str()).collect();
         let children: Vec<Vec<Child>> = tabs.iter().map(|t| self.children(t.position)).collect();
-        if self.expanded.is_some_and(|p| {
-            tabs.iter()
-                .zip(&children)
-                .all(|(t, c)| t.position != p || c.is_empty())
-        }) {
-            self.expanded = None;
-        }
         let extra: Vec<usize> = tabs
             .iter()
             .zip(&children)
             .map(|(t, kids)| {
-                let open = self.expanded == Some(t.position);
                 let fold = if kids.is_empty() {
                     0
                 } else {
-                    text_width(&fold_label(kids.len(), open))
+                    text_width(&fold_label(kids.len()))
                 };
-                let list: usize = if open {
-                    kids.iter().map(|k| text_width(&child_label(k))).sum()
-                } else {
-                    0
-                };
-                2 * TAB_PAD + TAB_GAP + if tab_marker(t).is_some() { 2 } else { 0 } + fold + list
+                2 * TAB_PAD + TAB_GAP + if tab_marker(t).is_some() { 2 } else { 0 } + fold
             })
             .collect();
         let mut room = cols.saturating_sub(left.width + right.width + PLUS_COLS);
@@ -348,7 +402,6 @@ impl ZellijPlugin for TopBar {
         let mut line = left;
         self.spans.clear();
         self.folds.clear();
-        self.chips.clear();
         for (((tab, name), extra), kids) in tabs.iter().zip(&names).zip(&extra).zip(&children) {
             if line.width + text_width(name) + extra + PLUS_COLS + right.width > cols {
                 break;
@@ -368,23 +421,10 @@ impl ZellijPlugin for TopBar {
             line.push(&" ".repeat(TAB_PAD), None, Some(bg_colour), false);
             self.spans.push((start, line.width, tab.position));
             if let Some(fold) = fold_state(&kids.iter().map(|k| k.state).collect::<Vec<_>>()) {
-                let open = self.expanded == Some(tab.position);
                 let start = line.width;
-                let label = fold_label(kids.len(), open);
+                let label = fold_label(kids.len());
                 line.push(&label, Some(state_colour(fold)), Some(SURFACE1), true);
                 self.folds.push((start, line.width, tab.position));
-                if open {
-                    for kid in kids {
-                        let start = line.width;
-                        line.push(
-                            &child_label(kid),
-                            Some(state_colour(kid.state)),
-                            Some(CRUST),
-                            false,
-                        );
-                        self.chips.push((start, line.width, tab.position, kid.pane));
-                    }
-                }
             }
             line.space(TAB_GAP);
         }
@@ -424,7 +464,7 @@ impl TopBar {
         };
         let mut kids: Vec<Child> = panes
             .iter()
-            .filter(|p| !p.is_plugin && !p.exited && p.is_floating)
+            .filter(|p| is_child(p))
             .filter_map(|p| {
                 let record = p.program_status.iter().find(|r| r.is_root())?;
                 let state = State::from_program_state(record.state.as_ref()?.as_str())?;
@@ -441,23 +481,14 @@ impl TopBar {
         kids
     }
 
-    /// A click on the band: a `▾N` opens or closes its list (and keeps it open), a listed
-    /// child is shown, a tab is gone to (the current one, with floating panes on screen, hides
-    /// them: back to the parent), the + opens a new tab.
+    /// A click on the band: a `▾N` opens the menu of its children, a tab is gone to (the
+    /// current one, with floating panes on screen, hides them: back to the parent), the + opens
+    /// a new tab.
     fn click(&mut self, column: usize) -> bool {
         let within = |s: usize, e: usize| (s..e).contains(&column);
         if let Some(&(_, _, position)) = self.folds.iter().find(|f| within(f.0, f.1)) {
-            if self.expanded == Some(position) && self.pinned {
-                self.expanded = None;
-            } else {
-                self.expanded = Some(position);
-                self.pinned = true;
-            }
-            return true;
-        }
-        if let Some(&(_, _, position, pane)) = self.chips.iter().find(|c| within(c.0, c.1)) {
-            self.show_child(position, pane);
-            return true;
+            self.open_menu(position);
+            return false;
         }
         if let Some(&(_, _, position)) = self.spans.iter().find(|t| within(t.0, t.1)) {
             match self.tabs.iter().find(|t| t.position == position) {
@@ -472,49 +503,21 @@ impl TopBar {
         false
     }
 
-    /// The pointer over the band (`None`: over the rest of this pane): over a `▾N` or a listed
-    /// child it opens that list, for [`HOVER_SECS`] after it last moves there; anywhere else it
-    /// closes a list opened this way.
-    fn hover(&mut self, column: Option<usize>) -> bool {
-        let over = column.and_then(|c| {
-            let within = |s: usize, e: usize| (s..e).contains(&c);
-            self.folds
-                .iter()
-                .find(|f| within(f.0, f.1))
-                .map(|f| f.2)
-                .or_else(|| self.chips.iter().find(|k| within(k.0, k.1)).map(|k| k.2))
-        });
-        match over {
-            Some(position) => {
-                self.hovered = true;
-                if self.expanded == Some(position) {
-                    return false;
-                }
-                self.expanded = Some(position);
-                self.pinned = false;
-                set_timeout(HOVER_SECS);
-                true
-            }
-            None if !self.pinned && self.expanded.is_some() => {
-                self.expanded = None;
-                true
-            }
-            None => false,
+    /// The children of a tab as a menu under the pointer (Zellij's prompt popup). The answer
+    /// comes back as a PromptResult event.
+    fn open_menu(&mut self, position: usize) {
+        let items: Vec<ChoiceItem> = self
+            .children(position)
+            .iter()
+            .map(|k| ChoiceItem::labeled(k.pane.to_string(), menu_label(k)))
+            .collect();
+        if items.is_empty() {
+            return;
         }
-    }
-
-    /// Closes a list opened by hovering once the pointer has left it for [`HOVER_SECS`]
-    /// (Zellij says nothing when the pointer leaves this pane).
-    fn hover_timer(&mut self) -> bool {
-        if self.pinned || self.expanded.is_none() {
-            return false;
-        }
-        if std::mem::take(&mut self.hovered) {
-            set_timeout(HOVER_SECS);
-            return false;
-        }
-        self.expanded = None;
-        true
+        let request = PromptRequest::menu(items)
+            .placement(PromptPlacement::Mouse)
+            .outside_click(OutsideClick::Close);
+        self.menu = Some((prompt(request), position));
     }
 
     /// Shows a child task floating over its tab, going to that tab first.
@@ -526,7 +529,84 @@ impl TopBar {
             let _ = show_floating_panes(Some(tab.tab_id));
         }
         focus_terminal_pane(pane, true, false);
-        self.expanded = None;
+    }
+
+    /// Gives a shown child its ✕: when this bar's tab is the current one, with its floating
+    /// panes on screen and a child among them, and the tab has no ✕ yet, one is opened (an
+    /// instance of this plugin with role "close", which then follows the child by itself).
+    fn ensure_close(&mut self) {
+        let (Some(position), Some(url)) = (self.own_tab, self.url.clone()) else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter().find(|t| t.position == position) else {
+            return;
+        };
+        let Some(panes) = self.panes.panes.get(&position) else {
+            return;
+        };
+        // Bars are tiled: a floating pane of this plugin is a ✕.
+        if panes
+            .iter()
+            .any(|p| p.is_plugin && p.is_floating && p.plugin_url.as_deref() == Some(url.as_str()))
+        {
+            self.close_asked = false;
+            return;
+        }
+        if !tab.active || !tab.are_floating_panes_visible {
+            self.close_asked = false;
+            return;
+        }
+        if self.close_asked {
+            return;
+        }
+        let Some(child) = shown_child(panes) else {
+            return;
+        };
+        let Some((_, _, coordinates)) = close_coordinates(child) else {
+            return;
+        };
+        let child = child.id;
+        let configuration = BTreeMap::from([("role".to_owned(), "close".to_owned())]);
+        self.close_asked = true;
+        open_plugin_pane_floating(&url, configuration, Some(coordinates), BTreeMap::new());
+        focus_terminal_pane(child, true, false);
+    }
+
+    /// The ✕ of a shown child: follows the child's top-right corner, hides the floating panes
+    /// when clicked, and closes itself when its tab has no child left.
+    fn close_update(&mut self, event: Event) -> bool {
+        match event {
+            Event::PermissionRequestResult(PermissionStatus::Granted) => {
+                set_selectable(false);
+                false
+            }
+            Event::PaneUpdate(manifest) => {
+                let me = get_plugin_ids().plugin_id;
+                let Some(panes) = manifest
+                    .panes
+                    .values()
+                    .find(|panes| panes.iter().any(|p| p.is_plugin && p.id == me))
+                else {
+                    return false;
+                };
+                let Some(child) = shown_child(panes) else {
+                    close_self();
+                    return false;
+                };
+                if let Some((x, y, coordinates)) = close_coordinates(child) {
+                    if self.close_at != Some((x, y)) {
+                        self.close_at = Some((x, y));
+                        change_floating_panes_coordinates(vec![(PaneId::Plugin(me), coordinates)]);
+                    }
+                }
+                false
+            }
+            Event::Mouse(Mouse::LeftClick(..)) => {
+                let _ = hide_floating_panes(None);
+                false
+            }
+            _ => false,
+        }
     }
 
     /// Names every tab that runs an agent after it: `core: claude-usage` gives `claude-usage`.

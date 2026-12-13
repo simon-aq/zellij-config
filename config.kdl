@@ -20,5 +20,9 @@ keybinds {
         bind "Ctrl Alt Left" { GoToPreviousTab; }
         // Attention inbox (Zellij 0.46+): every pane, in every session, that needs you.
         bind "Alt i" { ToggleSessionCard; }
+        // Hide a child task shown floating over its tab: back on the parent. Not Esc: Esc
+        // belongs to the program in the pane (Claude Code stops with it), and a binding cannot
+        // tell a child from its parent.
+        bind "Alt x" { HideFloatingPanes; }
     }
 }
