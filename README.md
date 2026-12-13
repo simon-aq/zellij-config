@@ -7,6 +7,8 @@ It is built around one idea: the terminal belongs to the program inside the pane
 Zellij starts **locked**, so every key reaches the agent or editor; moving between
 panes and tabs still works without unlocking.
 
+![Zellij with the three-zone status bar](docs/screenshot.png)
+
 ## What is in it
 
 | File | What it does |
