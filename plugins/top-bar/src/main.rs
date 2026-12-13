@@ -259,6 +259,7 @@ impl ZellijPlugin for TopBar {
             subscribe(&[
                 EventType::PermissionRequestResult,
                 EventType::PaneUpdate,
+                EventType::TabUpdate,
                 EventType::Mouse,
             ]);
             return;
@@ -573,7 +574,10 @@ impl TopBar {
     }
 
     /// The ✕ of a shown child: follows the child's top-right corner, hides the floating panes
-    /// when clicked, and closes itself when its tab has no child left.
+    /// when clicked, and closes itself as soon as its tab's floating panes are hidden (by it, a
+    /// click outside, Alt x, the tab) or the tab has no child left. It is pinned, and Zellij
+    /// keeps pinned panes on screen with the floating panes hidden: it cannot stay behind. The
+    /// bar opens a new one the next time a child is shown.
     fn close_update(&mut self, event: Event) -> bool {
         match event {
             Event::PermissionRequestResult(PermissionStatus::Granted) => {
@@ -582,13 +586,14 @@ impl TopBar {
             }
             Event::PaneUpdate(manifest) => {
                 let me = get_plugin_ids().plugin_id;
-                let Some(panes) = manifest
+                let Some((position, panes)) = manifest
                     .panes
-                    .values()
-                    .find(|panes| panes.iter().any(|p| p.is_plugin && p.id == me))
+                    .iter()
+                    .find(|(_, panes)| panes.iter().any(|p| p.is_plugin && p.id == me))
                 else {
                     return false;
                 };
+                self.own_tab = Some(*position);
                 let Some(child) = shown_child(panes) else {
                     close_self();
                     return false;
@@ -601,8 +606,19 @@ impl TopBar {
                 }
                 false
             }
+            Event::TabUpdate(tabs) => {
+                let hidden = self.own_tab.is_some_and(|position| {
+                    tabs.iter()
+                        .any(|t| t.position == position && !t.are_floating_panes_visible)
+                });
+                if hidden {
+                    close_self();
+                }
+                false
+            }
             Event::Mouse(Mouse::LeftClick(..)) => {
                 let _ = hide_floating_panes(None);
+                close_self();
                 false
             }
             _ => false,
