@@ -9,6 +9,10 @@ zellij="${ZELLIJ_BIN:-zellij}"
 claude_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 # shellcheck disable=SC2034 # used by the scripts that source this
 log_dir="${XDG_CACHE_HOME:-$HOME/.cache}/zellij-config"
+# Child tasks (task.sh -p): <session id>/<pane>.json, one JSON object per child, with pane,
+# name, parent_pane, parent_tab_id, folder, card and opened. A record whose pane is gone is stale.
+# shellcheck disable=SC2034
+children_dir="$log_dir/children"
 
 # A session's id stays the same when it is renamed; the name its processes carry does not, so
 # that name is never trusted. Zellij keeps each session's metadata in a folder named after its
@@ -31,8 +35,10 @@ current_session() {
   [ -n "${ZELLIJ_SESSION_ID:-}" ] && name_of_id "$ZELLIJ_SESSION_ID"
 }
 
+# Not `zellij ... | grep -q`: grep leaving at the first match can kill the writer with SIGPIPE,
+# and with pipefail the pipeline then fails though the line was found.
 session_exists() {
-  "$zellij" list-sessions --short --no-formatting 2> /dev/null | grep -qxF "$1"
+  grep -qxF "$1" <<< "$("$zellij" list-sessions --short --no-formatting 2> /dev/null)"
 }
 
 # The layout file of a session: <session>.kdl in the first folder of ZJ_LAYOUT_DIRS that has it.
@@ -70,12 +76,20 @@ tab_of_pane() {
     jq -r --argjson t "$position" '.[] | select(.position == $t) | .name'
 }
 
-# A field of a running Claude's record (sessionId, name, status, cwd).
+# A field of a running Claude's record (sessionId, name, status, cwd, bridgeSessionId).
 claude_field() { jq -r ".$2 // empty" "$claude_dir/sessions/$1.json" 2> /dev/null; }
+
+# Whether a running Claude has Remote Control on: started with --remote-control, or turned on
+# later with /remote-control, which records the bridge session in its record.
+claude_remote() {
+  [ -n "$(claude_field "$1" bridgeSessionId)" ] ||
+    grep -qE '^--remote-control(=|$)' <<< "$(tr '\0' '\n' < "/proc/$1/cmdline" 2> /dev/null)"
+}
 
 # The flags a Claude was started with, shell-quoted, minus the conversation it opened and any
 # prompt: what it needs to be started again the same way. With a second argument `noname` its
-# name is left out too, for a new Claude that is named by whoever starts it.
+# name is left out too, and --remote-control with the name it may carry, for a new Claude that is
+# named by whoever starts it (see claude_remote).
 claude_flags() {
   local -a argv out=()
   local i arg
@@ -94,10 +108,12 @@ claude_flags() {
         --disallowedTools | --remote-control-session-name-prefix)
         out+=("$arg" "${argv[i + 1]:-}"); i=$((i + 1)) ;;
       --remote-control) # its name is optional
-        out+=("$arg")
+        [ "${2:-}" = noname ] || out+=("$arg")
         if [ -n "${argv[i + 1]:-}" ] && [ "${argv[i + 1]:0:1}" != - ]; then
-          out+=("${argv[i + 1]}"); i=$((i + 1))
+          [ "${2:-}" = noname ] || out+=("${argv[i + 1]}")
+          i=$((i + 1))
         fi ;;
+      --remote-control=*) [ "${2:-}" = noname ] || out+=("$arg") ;;
       -*) out+=("$arg") ;;
       *) ;; # a prompt or a script path: never sent again
     esac
