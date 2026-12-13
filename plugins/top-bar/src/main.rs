@@ -1,0 +1,400 @@
+//! top-bar: a one-line Zellij bar with flat tabs, a badge naming the machine, and what needs you.
+//!
+//! ```text
+//!   docs-portal    api-gateway    bash              ● 1 need you   core   my-server
+//! ```
+//!
+//! - the tabs as flat blocks, the current one highlighted; a tab whose agent needs you or
+//!   failed gets a marker; click a tab to go to it, or the + after them for a new tab; a
+//!   tab running an agent is named after it (`core: claude-usage` names it claude-usage);
+//! - on the right: how many agents need you or failed, across every session; the input mode,
+//!   only while it is not the default locked mode; the session name; and a badge with the
+//!   machine's name, so it is always clear which server this is.
+//!
+//! Meant to sit above the terminal panes only, with the agents sidebar on its left (see
+//! layouts/agents.kdl), so the tabs start where the terminal starts.
+//!
+//! Configuration (in the layout, all optional):
+//!   host_label       "my-server"         badge text; no badge when empty
+//!   needs_you_label  "need you"
+//!   failed_label     "failed"
+
+use std::collections::BTreeMap;
+
+use agents_core::{fit_tab_names, kdl_plugin, new_tab_layout, tab_name_from_title, text_width};
+use zellij_tile::prelude::*;
+
+// Catppuccin Mocha, the theme of this configuration.
+type Rgb = (u8, u8, u8);
+const CRUST: Rgb = (17, 17, 27);
+const MANTLE: Rgb = (24, 24, 37);
+const SURFACE0: Rgb = (49, 50, 68);
+/// The band behind the tabs, darker than the terminal so the bar's edges show.
+const BAND: Rgb = MANTLE;
+const SUBTEXT: Rgb = (186, 194, 222);
+const TEXT: Rgb = (205, 214, 244);
+const BLUE: Rgb = (137, 180, 250);
+const MAUVE: Rgb = (203, 166, 247);
+const PEACH: Rgb = (250, 179, 135);
+const RED: Rgb = (243, 139, 168);
+
+/// Spaces on each side of a tab name, and blank columns between two tabs.
+const TAB_PAD: usize = 2;
+const TAB_GAP: usize = 1;
+/// Columns of the + button that opens a new tab.
+const PLUS_COLS: usize = 2 * TAB_PAD + 1;
+
+fn fg((r, g, b): Rgb) -> String {
+    format!("\u{1b}[38;2;{r};{g};{b}m")
+}
+
+fn bg((r, g, b): Rgb) -> String {
+    format!("\u{1b}[48;2;{r};{g};{b}m")
+}
+
+const BOLD: &str = "\u{1b}[1m";
+const RESET: &str = "\u{1b}[0m";
+/// The terminal's own background, whatever it is (a colour, an image, transparency).
+const DEFAULT_BG: &str = "\u{1b}[49m";
+
+/// A line of coloured segments that knows how wide it is on screen.
+#[derive(Default, Clone)]
+struct Line {
+    text: String,
+    width: usize,
+}
+
+impl Line {
+    /// Adds a segment; with no background of its own it sits on the band.
+    fn push(&mut self, text: &str, fg_colour: Option<Rgb>, bg_colour: Option<Rgb>, bold: bool) {
+        self.text.push_str(&bg(bg_colour.unwrap_or(BAND)));
+        if let Some(c) = fg_colour {
+            self.text.push_str(&fg(c));
+        }
+        if bold {
+            self.text.push_str(BOLD);
+        }
+        self.text.push_str(text);
+        self.text.push_str(RESET);
+        self.width += text_width(text);
+    }
+
+    fn space(&mut self, n: usize) {
+        self.text
+            .push_str(&format!("{}{}{RESET}", bg(BAND), " ".repeat(n)));
+        self.width += n;
+    }
+
+    fn append(&mut self, other: Line) {
+        self.text.push_str(&other.text);
+        self.width += other.width;
+    }
+
+    /// The row above or below this line: half a row of band, so the band is two rows tall with
+    /// the tabs one row tall in its middle and the terminal's own background around it: the
+    /// lower half block `▄` above, the upper half block `▀` below. Tabs cannot grow into
+    /// these rows: a cell has two colours, and there would be three (terminal, band, tab).
+    fn edge(&self, below: bool) -> String {
+        let half = if below { '▀' } else { '▄' };
+        let mut row = String::new();
+        row.push_str(DEFAULT_BG);
+        row.push_str(&fg(BAND));
+        row.push_str(&half.to_string().repeat(self.width));
+        row.push_str(RESET);
+        row
+    }
+}
+
+/// The marker a tab gets, if its agent needs something from you.
+fn tab_marker(tab: &TabInfo) -> Option<(&'static str, Rgb)> {
+    if tab.attention.muted {
+        return None;
+    }
+    match tab.attention.status {
+        AttentionStatus::NeedsYou => Some(("●", PEACH)),
+        AttentionStatus::Failed => Some(("✗", RED)),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct TopBar {
+    host_label: String,
+    needs_you_label: String,
+    failed_label: String,
+    session: String,
+    mode: Option<InputMode>,
+    tabs: Vec<TabInfo>,
+    global: GlobalAttention,
+    /// Columns each tab took when last drawn, `(start, end, position)`, for clicks.
+    spans: Vec<(usize, usize, usize)>,
+    /// Columns of the + button when last drawn.
+    plus: Option<(usize, usize)>,
+    /// This bar's own configuration and location, to put the same bar in a new tab.
+    configuration: Vec<(String, String)>,
+    url: Option<String>,
+    /// Rows this bar has: the band and the margin under it, copied into new tabs.
+    rows: usize,
+    /// Rows of those that are the band; clicks below it, on the margin, do nothing.
+    band_rows: usize,
+    /// The session's panes, by tab position, as last reported.
+    panes: PaneManifest,
+    /// Tab names already asked for, by tab position.
+    asked: BTreeMap<usize, String>,
+}
+
+register_plugin!(TopBar);
+
+impl ZellijPlugin for TopBar {
+    fn load(&mut self, configuration: BTreeMap<String, String>) {
+        let get = |key: &str, default: &str| {
+            configuration
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| default.to_owned())
+        };
+        self.configuration = ["host_label", "needs_you_label", "failed_label"]
+            .iter()
+            .filter_map(|key| Some((key.to_string(), configuration.get(*key)?.clone())))
+            .collect();
+        self.host_label = get("host_label", "");
+        self.needs_you_label = get("needs_you_label", "need you");
+        self.failed_label = get("failed_label", "failed");
+        request_permission(&[
+            PermissionType::ReadApplicationState,
+            PermissionType::ChangeApplicationState,
+        ]);
+        subscribe(&[
+            EventType::PermissionRequestResult,
+            EventType::ModeUpdate,
+            EventType::TabUpdate,
+            EventType::GlobalAttentionUpdate,
+            EventType::PaneUpdate,
+            EventType::Mouse,
+        ]);
+    }
+
+    fn update(&mut self, event: Event) -> bool {
+        match event {
+            Event::PermissionRequestResult(PermissionStatus::Granted) => {
+                set_selectable(false);
+                true
+            }
+            Event::ModeUpdate(mode) => {
+                self.session = mode.session_name.unwrap_or_default();
+                self.mode = Some(mode.mode);
+                true
+            }
+            Event::TabUpdate(tabs) => {
+                self.tabs = tabs;
+                self.name_tabs();
+                true
+            }
+            Event::PaneUpdate(panes) => {
+                let me = get_plugin_ids().plugin_id;
+                if self.url.is_none() {
+                    self.url = panes
+                        .panes
+                        .values()
+                        .flatten()
+                        .find(|p| p.is_plugin && p.id == me)
+                        .and_then(|p| p.plugin_url.clone());
+                }
+                self.panes = panes;
+                self.name_tabs();
+                false
+            }
+            Event::GlobalAttentionUpdate(global) => {
+                let changed = global != self.global;
+                self.global = global;
+                changed
+            }
+            Event::Mouse(Mouse::LeftClick(row, column))
+                if usize::try_from(row).is_ok_and(|r| r < self.band_rows) =>
+            {
+                if let Some((_, _, position)) = self
+                    .spans
+                    .iter()
+                    .find(|(s, e, _)| (*s..*e).contains(&column))
+                {
+                    switch_tab_to(*position as u32 + 1);
+                } else if self.plus.is_some_and(|(s, e)| (s..e).contains(&column)) {
+                    self.open_new_tab();
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn render(&mut self, rows: usize, cols: usize) {
+        self.rows = rows.max(1);
+        // Tabs on the left, starting right after the sidebar's edge line; on the right, what
+        // needs you, the mode (only when not locked), the session and the machine's badge.
+        let mut left = Line::default();
+        left.space(1);
+
+        let mut place = Line::default();
+        if let Some(mode) = self.mode.filter(|m| *m != InputMode::Locked) {
+            let name = format!(" {} ", format!("{mode:?}").to_uppercase());
+            place.push(&name, Some(CRUST), Some(PEACH), true);
+            place.space(1);
+        }
+        if !self.session.is_empty() {
+            place.push(&format!(" {} ", self.session), Some(TEXT), None, true);
+            place.space(1);
+        }
+        if !self.host_label.is_empty() {
+            place.push(
+                &format!(" {} ", self.host_label),
+                Some(CRUST),
+                Some(MAUVE),
+                true,
+            );
+        }
+        place.space(1);
+
+        let mut right = self.counts();
+        right.append(place.clone());
+
+        let tabs: Vec<&TabInfo> = self.tabs.iter().collect();
+        let names: Vec<&str> = tabs.iter().map(|t| t.name.as_str()).collect();
+        let extra: Vec<usize> = tabs
+            .iter()
+            .map(|t| 2 * TAB_PAD + TAB_GAP + if tab_marker(t).is_some() { 2 } else { 0 })
+            .collect();
+        let mut room = cols.saturating_sub(left.width + right.width + PLUS_COLS);
+        if extra.iter().sum::<usize>() + tabs.len() * 4 > room {
+            // Not even short names fit next to the counts: the tabs matter more.
+            right = place;
+            room = cols.saturating_sub(left.width + right.width + PLUS_COLS);
+        }
+        let names = fit_tab_names(&names, &extra, room);
+
+        let mut line = left;
+        self.spans.clear();
+        for ((tab, name), extra) in tabs.iter().zip(&names).zip(&extra) {
+            if line.width + text_width(name) + extra + PLUS_COLS + right.width > cols {
+                break;
+            }
+            let start = line.width;
+            let (fg_colour, bg_colour) = if tab.active {
+                (CRUST, BLUE)
+            } else {
+                (SUBTEXT, SURFACE0)
+            };
+            line.push(&" ".repeat(TAB_PAD), None, Some(bg_colour), false);
+            if let Some((marker, colour)) = tab_marker(tab) {
+                let colour = if tab.active { CRUST } else { colour };
+                line.push(&format!("{marker} "), Some(colour), Some(bg_colour), true);
+            }
+            line.push(name, Some(fg_colour), Some(bg_colour), tab.active);
+            line.push(&" ".repeat(TAB_PAD), None, Some(bg_colour), false);
+            self.spans.push((start, line.width, tab.position));
+            line.space(TAB_GAP);
+        }
+
+        // The + button: a new tab, with the sidebar and this bar, like every other.
+        let start = line.width;
+        line.push(
+            &format!("{0}+{0}", " ".repeat(TAB_PAD)),
+            Some(SUBTEXT),
+            Some(SURFACE0),
+            true,
+        );
+        self.plus = Some((start, line.width));
+
+        line.space(cols.saturating_sub(line.width + right.width));
+        line.append(right);
+        // With three rows or more the band grows half a row above and below the names;
+        // the rest of the last row and any rows under it stay blank, a margin above the terminal.
+        let band = if rows >= 3 {
+            vec![line.edge(false), line.text.clone(), line.edge(true)]
+        } else {
+            vec![line.text.clone()]
+        };
+        self.band_rows = band.len();
+        let blank = std::iter::repeat_n(String::new(), rows.saturating_sub(band.len()));
+        let screen: Vec<String> = band.into_iter().chain(blank).collect();
+        print!("{}", screen.join("\n"));
+    }
+}
+
+impl TopBar {
+    /// Names every tab that runs an agent after it: `core: claude-usage` gives `claude-usage`.
+    /// Only panes whose program reports its state (an agent) count, so a shell's title never
+    /// renames a tab. Every tab's bar does this, and Zellij starts a bar only when its tab is
+    /// first shown, so any running bar names all tabs. A rename is asked only when the name
+    /// differs and was not asked already: the bars agree and never ask in a loop.
+    fn name_tabs(&mut self) {
+        let mut renames = vec![];
+        for tab in &self.tabs {
+            let Some(panes) = self.panes.panes.get(&tab.position) else {
+                continue;
+            };
+            let Some(name) = panes
+                .iter()
+                .filter(|p| !p.is_plugin && !p.exited)
+                .filter(|p| p.program_status.iter().any(|r| r.is_root()))
+                .find_map(|p| tab_name_from_title(&p.title))
+            else {
+                continue;
+            };
+            if tab.name != name && self.asked.get(&tab.position) != Some(&name) {
+                renames.push((tab.position, name));
+            }
+        }
+        for (position, name) in renames {
+            // Zellij counts tab positions from 1 here.
+            rename_tab(position as u32 + 1, &name);
+            self.asked.insert(position, name);
+        }
+    }
+
+    /// A new tab with the same frame as the current one (sidebar, this bar, an empty terminal),
+    /// in the current tab's folder. Falls back to Zellij's plain new tab.
+    fn open_new_tab(&self) {
+        let current = self.tabs.iter().find(|t| t.active).map(|t| t.position);
+        let dumped = current.and_then(|position| dump_session_layout_for_tab(position).ok());
+        let (Some((tab_layout, _)), Some(url)) = (dumped, self.url.as_deref()) else {
+            new_tab(None::<&str>, None::<&str>);
+            return;
+        };
+        let configuration: Vec<(&str, &str)> = self
+            .configuration
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        new_tabs_with_layout(&new_tab_layout(
+            &tab_layout,
+            &kdl_plugin(url, &configuration),
+            self.rows,
+        ));
+    }
+
+    /// "● 1 need you  ✗ 1 failed", counting agents in every session; empty when none.
+    fn counts(&self) -> Line {
+        let (mut needs_you, mut failed) = (0, 0);
+        for item in &self.global.items {
+            if item.item.attention.source != Some(AttentionSource::ProgramStatus) {
+                continue;
+            }
+            match item.item.attention.status {
+                AttentionStatus::NeedsYou => needs_you += 1,
+                AttentionStatus::Failed => failed += 1,
+                _ => {}
+            }
+        }
+        let mut line = Line::default();
+        for (count, icon, label, colour) in [
+            (needs_you, "●", &self.needs_you_label, PEACH),
+            (failed, "✗", &self.failed_label, RED),
+        ] {
+            if count > 0 {
+                line.push(&format!("{icon} {count} {label}"), Some(colour), None, true);
+                line.space(2);
+            }
+        }
+        line
+    }
+}

@@ -1,13 +1,13 @@
 [package]
-name = "agents-sidebar"
-description = "Zellij plugin: a sidebar with one row per coding agent, across sessions, by what it needs from you"
+name = "top-bar"
+description = "Zellij plugin: a one-line top bar with a host badge, the session, tabs marked by what their agents need, and counts across sessions"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "agents-sidebar"
+name = "top-bar"
 path = "src/main.rs"
 
 [dependencies]

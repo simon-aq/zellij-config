@@ -1,14 +1,15 @@
-[workspace]
-resolver = "2"
-members = ["core", "plugin"]
+[package]
+name = "agents-sidebar"
+description = "Zellij plugin: a sidebar with one row per coding agent, across sessions, by what it needs from you"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 
-[workspace.package]
-version = "0.1.0"
-edition = "2021"
-license = "MIT"
-repository = "https://github.com/simon-aq/zellij-config"
+[[bin]]
+name = "agents-sidebar"
+path = "src/main.rs"
 
-[profile.release]
-opt-level = "s"
-lto = true
-strip = true
+[dependencies]
+agents-core = { path = "../core" }
+zellij-tile = "=0.46.1"

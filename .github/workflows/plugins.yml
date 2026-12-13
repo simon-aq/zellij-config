@@ -3,18 +3,18 @@ name: plugins
 on:
   push:
     branches: [main]
-    tags: ["agents-sidebar-v*"]
+    tags: ["agents-sidebar-v*", "plugins-v*"]
   pull_request:
 
 permissions:
   contents: write
 
 jobs:
-  agents-sidebar:
+  plugins:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: plugins/agents-sidebar
+        working-directory: plugins
     steps:
       - uses: actions/checkout@v4
       - name: Rust with the WebAssembly target
@@ -23,21 +23,23 @@ jobs:
           rustup default stable
       - name: Test the core logic
         run: cargo test -p agents-core
-      - name: Build the plugin
+      - name: Build the plugins
         run: |
-          cargo build --release -p agents-sidebar --target wasm32-wasip1
-          cp target/wasm32-wasip1/release/agents-sidebar.wasm .
-          sha256sum agents-sidebar.wasm > agents-sidebar.wasm.sha256
+          cargo build --release -p agents-sidebar -p top-bar --target wasm32-wasip1
+          for plugin in agents-sidebar top-bar; do
+            cp "target/wasm32-wasip1/release/$plugin.wasm" .
+            sha256sum "$plugin.wasm" > "$plugin.wasm.sha256"
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: agents-sidebar
+          name: plugins
           path: |
-            plugins/agents-sidebar/agents-sidebar.wasm
-            plugins/agents-sidebar/agents-sidebar.wasm.sha256
+            plugins/*.wasm
+            plugins/*.wasm.sha256
       - name: Release
-        if: startsWith(github.ref, 'refs/tags/agents-sidebar-v')
+        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" agents-sidebar.wasm agents-sidebar.wasm.sha256 \
-            --title "$GITHUB_REF_NAME" --notes "Zellij agents sidebar plugin. Requires Zellij 0.46."
+          gh release create "$GITHUB_REF_NAME" ./*.wasm ./*.wasm.sha256 \
+            --title "$GITHUB_REF_NAME" --notes "Zellij plugins: agents sidebar and top bar. Require Zellij 0.46."

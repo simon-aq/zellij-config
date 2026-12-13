@@ -7,7 +7,7 @@ theme "catppuccin-mocha"
 default_layout "agents"
 show_startup_tips false
 show_release_notes false
-pane_frames true
+pane_frames false
 
 keybinds {
     locked {

@@ -1,0 +1,648 @@
+//! agents-sidebar: a Zellij plugin that lists your sessions and every coding agent, with what
+//! each needs from you, like herdr's sidebar.
+//!
+//! - spaces: one row per Zellij session (a workspace), the current one highlighted, with the
+//!   most urgent state of its agents; click one to switch to it.
+//! - agents, from the middle down: a tree with one branch per session (the most urgent first)
+//!   and under it one row per agent: a state icon (a spinner while it works), the tab, and how
+//!   long ago it last changed, right-aligned. Click a row, or focus the sidebar and press
+//!   Enter, to jump to that agent, in whatever session it runs; click a session to switch.
+//! - at the bottom, Claude's usage limits: the five-hour window and the week, each as ten
+//!   blocks of 10% (green, then amber, then red), the share used and when it resets. Read every
+//!   20 seconds from a file a Claude Code statusline script writes (Claude Code gives the
+//!   limits to statusline scripts on subscription plans); the section is left out without it.
+//!
+//! Where the rows come from (Zellij 0.46):
+//! - the current session: every pane whose program reports its state through OSC 7501
+//!   (Claude Code does, with no setup), idle agents included;
+//! - other sessions: the panes Zellij's attention inbox tracks there (needs you, failed,
+//!   working, done). Zellij does not share idle state across sessions.
+//!
+//! Configuration (in the layout, all optional):
+//!   now_label  "now"               text for "changed less than a minute ago"
+//!   host_label "my-server"         badge on the first row, level with the tabs, naming the
+//!                                  machine; the first row stays blank when unset
+//!   usage_file  "/path/limits.json" the usage file (default ~/.claude/cache/rate-limits.json)
+//!   usage_title "claude"            title of the usage section
+//!   day_names   "Sun Mon … Sat"     weekday names for a reset more than a day away
+
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use agents_core::{
+    age, age_columns, filled_blocks, group_by_session, layout_child, parse_usage, parse_utc_offset,
+    reset_label, sort, text_width, truncate, Agent, State, Usage, SPINNER,
+};
+use zellij_tile::prelude::*;
+
+/// Seconds between redraws while an agent works (spinner) and while none does (ages).
+const SPIN_SECS: f64 = 0.15;
+const IDLE_SECS: f64 = 20.0;
+
+// Catppuccin Mocha, the theme of this configuration.
+const DIM: (u8, u8, u8) = (108, 112, 134);
+const SESSION: (u8, u8, u8) = (127, 200, 248);
+const TAB: (u8, u8, u8) = (255, 255, 255);
+const AGE: (u8, u8, u8) = (255, 209, 102);
+const SELECTED_BG: (u8, u8, u8) = (49, 50, 68);
+/// The machine's badge: Catppuccin mauve, dark text.
+const BADGE_BG: (u8, u8, u8) = (203, 166, 247);
+const BADGE_FG: (u8, u8, u8) = (17, 17, 27);
+/// Usage blocks by position, like the statusline's context bar: 1–5 green, 6–8 amber, 9–10
+/// red; unused blocks grey.
+const GREEN: (u8, u8, u8) = (166, 227, 161);
+const AMBER: (u8, u8, u8) = (249, 226, 175);
+const RED: (u8, u8, u8) = (243, 139, 168);
+const UNUSED: (u8, u8, u8) = (69, 71, 90);
+const RESET_TIME: (u8, u8, u8) = (186, 194, 222);
+/// Seconds between reads of the usage file.
+const USAGE_SECS: u64 = 20;
+/// The line between the sidebar and the terminals, like herdr's.
+const EDGE: &str = "│";
+const EDGE_COLOUR: (u8, u8, u8) = (69, 71, 90);
+
+fn state_colour(state: State) -> (u8, u8, u8) {
+    match state {
+        State::NeedsYou => (250, 179, 135),
+        State::Failed => (243, 139, 168),
+        State::Working => (137, 180, 250),
+        State::Done => (166, 227, 161),
+        State::Idle => DIM,
+    }
+}
+
+fn fg((r, g, b): (u8, u8, u8)) -> String {
+    format!("\u{1b}[38;2;{r};{g};{b}m")
+}
+
+fn bg((r, g, b): (u8, u8, u8)) -> String {
+    format!("\u{1b}[48;2;{r};{g};{b}m")
+}
+
+const BOLD: &str = "\u{1b}[1m";
+const RESET: &str = "\u{1b}[0m";
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Default)]
+struct Sidebar {
+    permitted: bool,
+    now_label: String,
+    host_label: String,
+    session: Option<String>,
+    tabs: Vec<TabInfo>,
+    panes: PaneManifest,
+    global: GlobalAttention,
+    /// Rows as last drawn, so a click or Enter knows which agent it means.
+    rows: Vec<Agent>,
+    /// What each drawn line leads to when clicked.
+    targets: Vec<Target>,
+    selected: usize,
+    /// Whether this sidebar has the focus: the selected row is only highlighted then.
+    focused: bool,
+    plugin_id: Option<u32>,
+    frame: usize,
+    timer_armed: bool,
+    /// Claude's usage limits as last read, the machine's UTC offset, and when they were read.
+    usage: Option<Usage>,
+    utc_offset: i64,
+    usage_read_ms: u64,
+    usage_file: String,
+    usage_title: String,
+    day_names: [String; 7],
+}
+
+/// What a click on a line of the sidebar does.
+#[derive(Clone, Debug, Default)]
+enum Target {
+    #[default]
+    Nothing,
+    Session(String),
+    Agent(usize),
+}
+
+register_plugin!(Sidebar);
+
+impl ZellijPlugin for Sidebar {
+    fn load(&mut self, configuration: BTreeMap<String, String>) {
+        self.host_label = configuration.get("host_label").cloned().unwrap_or_default();
+        self.now_label = configuration
+            .get("now_label")
+            .cloned()
+            .unwrap_or_else(|| "now".to_owned());
+        self.usage_file = configuration.get("usage_file").cloned().unwrap_or_default();
+        self.usage_title = configuration
+            .get("usage_title")
+            .cloned()
+            .unwrap_or_else(|| "claude".to_owned());
+        let days = configuration
+            .get("day_names")
+            .map(|d| d.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+            .unwrap_or_default();
+        self.day_names = days.try_into().unwrap_or_else(|_| {
+            ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map(str::to_owned)
+        });
+        request_permission(&[
+            PermissionType::ReadApplicationState,
+            PermissionType::ChangeApplicationState,
+            PermissionType::RunCommands,
+        ]);
+        subscribe(&[
+            EventType::PermissionRequestResult,
+            EventType::RunCommandResult,
+            EventType::ModeUpdate,
+            EventType::TabUpdate,
+            EventType::PaneUpdate,
+            EventType::GlobalAttentionUpdate,
+            EventType::Timer,
+            EventType::Key,
+            EventType::Mouse,
+        ]);
+        set_selectable(true);
+    }
+
+    fn update(&mut self, event: Event) -> bool {
+        match event {
+            Event::PermissionRequestResult(status) => {
+                self.permitted = status == PermissionStatus::Granted;
+                self.read_usage();
+                if self.permitted {
+                    // Not selectable once permitted: a click on a pane that can take the focus
+                    // only focuses it, so every other click on a row would be lost. Selectable
+                    // until then, so the permission prompt can be answered.
+                    set_selectable(false);
+                }
+                self.arm_timer();
+                true
+            }
+            Event::ModeUpdate(mode) => {
+                if mode.session_name != self.session {
+                    self.session = mode.session_name;
+                    return true;
+                }
+                false
+            }
+            Event::TabUpdate(tabs) => {
+                self.tabs = tabs;
+                self.refresh()
+            }
+            Event::PaneUpdate(panes) => {
+                let me = *self
+                    .plugin_id
+                    .get_or_insert_with(|| get_plugin_ids().plugin_id);
+                let focused = panes
+                    .panes
+                    .values()
+                    .flatten()
+                    .any(|p| p.is_plugin && p.id == me && p.is_focused);
+                let focus_changed = focused != self.focused;
+                self.focused = focused;
+                self.panes = panes;
+                self.refresh() || focus_changed
+            }
+            Event::GlobalAttentionUpdate(global) => {
+                self.global = global;
+                self.refresh()
+            }
+            Event::Timer(_) => {
+                self.timer_armed = false;
+                self.frame = (self.frame + 1) % SPINNER.len();
+                self.read_usage();
+                self.arm_timer();
+                true
+            }
+            Event::RunCommandResult(_, stdout, _, context) if context.contains_key("usage") => {
+                // The machine's UTC offset on the first line, the usage file after it.
+                let text = String::from_utf8_lossy(&stdout);
+                let (offset, json) = text.split_once('\n').unwrap_or((&text, ""));
+                self.utc_offset = parse_utc_offset(offset).unwrap_or(0);
+                let usage = parse_usage(json);
+                let changed = usage != self.usage;
+                self.usage = usage;
+                changed
+            }
+            Event::Key(key) => self.on_key(key),
+            Event::Mouse(Mouse::LeftClick(line, _)) => {
+                match self.targets.get(line.max(0) as usize).cloned() {
+                    Some(Target::Session(name)) => {
+                        if self.session.as_deref() != Some(name.as_str()) {
+                            switch_session(Some(&name));
+                        }
+                    }
+                    Some(Target::Agent(index)) => {
+                        self.selected = index;
+                        self.jump();
+                    }
+                    _ => {}
+                }
+                true
+            }
+            Event::Mouse(Mouse::ScrollDown(_)) => self.move_selection(1),
+            Event::Mouse(Mouse::ScrollUp(_)) => self.move_selection(-1),
+            _ => false,
+        }
+    }
+
+    fn render(&mut self, rows: usize, cols: usize) {
+        self.rows = self.ordered_agents();
+        if self.selected >= self.rows.len() {
+            self.selected = self.rows.len().saturating_sub(1);
+        }
+        // The last column is the edge line between the sidebar and the terminals.
+        let width = cols.saturating_sub(1);
+        let mut lines: Vec<(String, usize)> = vec![];
+        let mut targets: Vec<Target> = vec![];
+        let title = |text: &str| (format!(" {}{text}{RESET}", fg(DIM)), 1 + text.len());
+
+        // First row, level with the tabs: the machine's badge, if one is set.
+        if self.host_label.is_empty() {
+            lines.push((String::new(), 0));
+        } else {
+            let badge = format!(" {} ", truncate(&self.host_label, width.saturating_sub(3)));
+            lines.push((
+                format!(" {}{}{BOLD}{badge}{RESET}", bg(BADGE_BG), fg(BADGE_FG)),
+                1 + text_width(&badge),
+            ));
+        }
+        lines.push((String::new(), 0));
+        targets.resize(lines.len(), Target::Nothing);
+
+        // Spaces: the sessions, each with the most urgent state among its agents.
+        let mut sessions: Vec<(&str, bool)> = self
+            .global
+            .sessions
+            .iter()
+            .map(|s| (s.name.as_str(), s.is_current))
+            .collect();
+        sessions.sort();
+        if self.permitted && !sessions.is_empty() {
+            lines.push(title("spaces"));
+            lines.push((String::new(), 0));
+            targets.extend([Target::Nothing, Target::Nothing]);
+            for (name, current) in sessions {
+                let state = self
+                    .rows
+                    .iter()
+                    .filter(|a| a.session == name)
+                    .map(|a| a.state)
+                    .min()
+                    .unwrap_or(State::Idle);
+                let icon = if state == State::Working {
+                    SPINNER[self.frame]
+                } else {
+                    state.icon()
+                };
+                let shown = truncate(name, width.saturating_sub(4));
+                let (background, name_colour) = if current {
+                    (bg(SELECTED_BG), TAB)
+                } else {
+                    (String::new(), SESSION)
+                };
+                let used = 3 + text_width(&shown);
+                lines.push((
+                    format!(
+                        "{background} {}{BOLD}{icon}{RESET}{background} {}{BOLD}{shown}{RESET}{background}{}{RESET}",
+                        fg(state_colour(state)),
+                        fg(name_colour),
+                        " ".repeat(width.saturating_sub(used)),
+                    ),
+                    width,
+                ));
+                targets.push(Target::Session(name.to_owned()));
+            }
+            lines.push((String::new(), 0));
+            targets.push(Target::Nothing);
+        }
+
+        // Agents from the middle down, like herdr: a rule, the title, then a tree with one
+        // branch per session, so the session name is written once.
+        while lines.len() + 1 < rows / 2 {
+            lines.push((String::new(), 0));
+            targets.push(Target::Nothing);
+        }
+        lines.push((
+            format!("{}{}{RESET}", fg(EDGE_COLOUR), "─".repeat(width)),
+            width,
+        ));
+        targets.push(Target::Nothing);
+        lines.push(title("agents"));
+        lines.push((String::new(), 0));
+        targets.extend([Target::Nothing, Target::Nothing]);
+        if !self.permitted {
+            lines.push((format!(" {}waiting for permission{RESET}", fg(DIM)), 23));
+            targets.push(Target::Nothing);
+        } else if self.rows.is_empty() {
+            lines.push((format!(" {}no agents yet{RESET}", fg(DIM)), 14));
+            targets.push(Target::Nothing);
+        }
+
+        let now = now_ms();
+        let age_cols = age_columns(&self.now_label);
+        let groups = if self.permitted {
+            group_by_session(&self.rows)
+        } else {
+            vec![]
+        };
+        // The agent of the tab on screen is highlighted, like the current session above.
+        let active_tab = self.tabs.iter().find(|t| t.active).map(|t| t.position);
+        let mut index = 0;
+        for (session, members) in &groups {
+            let name = truncate(session, width.saturating_sub(2));
+            lines.push((
+                format!(" {}{BOLD}{name}{RESET}", fg(SESSION)),
+                1 + text_width(&name),
+            ));
+            targets.push(Target::Session(session.clone()));
+            for (k, agent) in members.iter().enumerate() {
+                let branch = if k + 1 == members.len() {
+                    "└─"
+                } else {
+                    "├─"
+                };
+                let row = layout_child(
+                    &agent.tab,
+                    &age(now, agent.changed_ms, &self.now_label),
+                    age_cols,
+                    width,
+                );
+                let icon = if agent.state == State::Working {
+                    SPINNER[self.frame]
+                } else {
+                    agent.state.icon()
+                };
+                let on_screen = agent.is_current_session
+                    && agent.tab_position.is_some()
+                    && agent.tab_position == active_tab;
+                let background = if on_screen || (self.focused && index == self.selected) {
+                    bg(SELECTED_BG)
+                } else {
+                    String::new()
+                };
+                // Every segment re-applies the background, because RESET clears it.
+                lines.push((
+                    format!(
+                        "{background} {}{branch}{RESET}{background} {}{BOLD}{icon}{RESET}{background} {}{BOLD}{}{RESET}{background}{}{}{BOLD}{}{RESET}{background} {RESET}",
+                        fg(EDGE_COLOUR),
+                        fg(state_colour(agent.state)),
+                        fg(TAB),
+                        row.tab,
+                        " ".repeat(row.pad),
+                        fg(AGE),
+                        row.age,
+                    ),
+                    row.width(),
+                ));
+                targets.push(Target::Agent(index));
+                index += 1;
+            }
+        }
+        // Claude's usage at the bottom, always in view: the agents above give way to it.
+        let usage = self.usage_lines(width);
+        if !usage.is_empty() && rows > usage.len() {
+            let room = rows - usage.len();
+            lines.truncate(room);
+            targets.truncate(room);
+            lines.resize(room, (String::new(), 0));
+            targets.resize(room, Target::Nothing);
+            targets.extend(usage.iter().map(|_| Target::Nothing));
+            lines.extend(usage);
+        }
+        self.targets = targets;
+
+        // Every row ends with the edge line, down to the bottom of the pane.
+        for i in 0..rows {
+            let (text, used) = lines
+                .get(i)
+                .map(|(t, w)| (t.as_str(), *w))
+                .unwrap_or(("", 0));
+            print!(
+                "{text}{}{}{EDGE}{RESET}",
+                " ".repeat(width.saturating_sub(used)),
+                fg(EDGE_COLOUR)
+            );
+            if i + 1 < rows {
+                println!();
+            }
+        }
+    }
+}
+
+impl Sidebar {
+    /// Reads the usage file again, at most every USAGE_SECS seconds, with the machine's UTC
+    /// offset first so reset times are local. The answer comes as a RunCommandResult.
+    fn read_usage(&mut self) {
+        let now = now_ms();
+        if !self.permitted || now.saturating_sub(self.usage_read_ms) < USAGE_SECS * 1000 {
+            return;
+        }
+        self.usage_read_ms = now;
+        let script = r#"date +%z; cat "${1:-$HOME/.claude/cache/rate-limits.json}""#;
+        run_command(
+            &["sh", "-c", script, "sh", &self.usage_file],
+            BTreeMap::from([("usage".to_owned(), String::new())]),
+        );
+    }
+
+    /// The usage section: a rule, the title, a blank line, one line per limit, a blank line.
+    fn usage_lines(&self, width: usize) -> Vec<(String, usize)> {
+        let Some(usage) = self.usage else {
+            return vec![];
+        };
+        let now = (now_ms() / 1000) as i64;
+        let mut lines = vec![
+            (
+                format!("{}{}{RESET}", fg(EDGE_COLOUR), "─".repeat(width)),
+                width,
+            ),
+            (
+                format!(" {}{}{RESET}", fg(DIM), self.usage_title),
+                1 + text_width(&self.usage_title),
+            ),
+            (String::new(), 0),
+        ];
+        for (label, limit) in [("5h", usage.five_hour), ("7d", usage.seven_day)] {
+            let Some(limit) = limit else { continue };
+            // A window that has already reset says nothing about now.
+            let current = limit.resets_at > now;
+            let used = if current { limit.used } else { 0.0 };
+            let filled = filled_blocks(used);
+            let blocks: String = (1..=10)
+                .map(|i| {
+                    let colour = match i {
+                        _ if i > filled => UNUSED,
+                        1..=5 => GREEN,
+                        6..=8 => AMBER,
+                        _ => RED,
+                    };
+                    format!("{}▮", fg(colour))
+                })
+                .collect();
+            let share = if current {
+                format!("{:.0}%", used)
+            } else {
+                "--%".to_owned()
+            };
+            let share_colour = match used {
+                u if u >= 80.0 => RED,
+                u if u >= 50.0 => AMBER,
+                _ => TAB,
+            };
+            let reset = reset_label(limit.resets_at, now, self.utc_offset, &self.day_names);
+            let used_cols = 4 + 10 + 1 + 4 + 2 + text_width(&reset);
+            lines.push((
+                format!(
+                    " {}{label}{RESET} {blocks}{RESET} {}{BOLD}{share:>4}{RESET}  {}{reset}{RESET}",
+                    fg(DIM),
+                    fg(share_colour),
+                    fg(RESET_TIME),
+                ),
+                used_cols.min(width),
+            ));
+        }
+        lines.push((String::new(), 0));
+        lines
+    }
+
+    /// Every agent in the order the tree draws them, so a row's index is its place here.
+    fn ordered_agents(&self) -> Vec<Agent> {
+        group_by_session(&self.agents())
+            .into_iter()
+            .flat_map(|(_, members)| members)
+            .collect()
+    }
+
+    /// Every agent to show, in row order.
+    fn agents(&self) -> Vec<Agent> {
+        let current = self
+            .session
+            .clone()
+            .unwrap_or_else(|| self.global.current_session.clone());
+        let mut agents = vec![];
+
+        // The current session: every pane whose program reports a state, idle included.
+        for (tab_position, panes) in &self.panes.panes {
+            let tab_name = self
+                .tabs
+                .iter()
+                .find(|t| t.position == *tab_position)
+                .map(|t| t.name.clone())
+                .unwrap_or_default();
+            for pane in panes.iter().filter(|p| !p.is_plugin && !p.exited) {
+                let Some(record) = pane.program_status.iter().find(|r| r.is_root()) else {
+                    continue;
+                };
+                let Some(state) = record
+                    .state
+                    .as_ref()
+                    .and_then(|s| State::from_program_state(s.as_str()))
+                else {
+                    continue;
+                };
+                agents.push(Agent {
+                    session: current.clone(),
+                    tab: tab_name.clone(),
+                    tab_position: Some(*tab_position),
+                    pane_id: pane.id,
+                    state,
+                    changed_ms: record.updated_ms,
+                    is_current_session: true,
+                });
+            }
+        }
+
+        // Other sessions: what their attention inbox tracks for reporting programs.
+        for item in self
+            .global
+            .items
+            .iter()
+            .filter(|i| !i.is_current && i.session != current)
+        {
+            if item.item.attention.source != Some(AttentionSource::ProgramStatus) {
+                continue;
+            }
+            let PaneId::Terminal(pane_id) = item.item.pane_id else {
+                continue;
+            };
+            let state = match item.item.attention.status {
+                AttentionStatus::NeedsYou => State::NeedsYou,
+                AttentionStatus::Failed => State::Failed,
+                AttentionStatus::Working => State::Working,
+                AttentionStatus::Done => State::Done,
+                _ => State::Idle,
+            };
+            agents.push(Agent {
+                session: item.session.clone(),
+                tab: item.item.tab_name.clone(),
+                tab_position: None,
+                pane_id,
+                state,
+                changed_ms: item.item.attention.changed_ms,
+                is_current_session: false,
+            });
+        }
+
+        sort(&mut agents);
+        agents
+    }
+
+    /// Redraw only when the rows changed.
+    fn refresh(&mut self) -> bool {
+        let rows = self.ordered_agents();
+        let changed = rows != self.rows;
+        if changed {
+            self.rows = rows;
+        }
+        self.arm_timer();
+        changed
+    }
+
+    fn arm_timer(&mut self) {
+        if self.timer_armed || !self.permitted {
+            return;
+        }
+        let working = self.rows.iter().any(|a| a.state == State::Working);
+        set_timeout(if working { SPIN_SECS } else { IDLE_SECS });
+        self.timer_armed = true;
+    }
+
+    fn on_key(&mut self, key: KeyWithModifier) -> bool {
+        match key.bare_key {
+            BareKey::Down | BareKey::Char('j') => self.move_selection(1),
+            BareKey::Up | BareKey::Char('k') => self.move_selection(-1),
+            BareKey::Enter => {
+                self.jump();
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn move_selection(&mut self, by: isize) -> bool {
+        if self.rows.is_empty() {
+            return false;
+        }
+        let last = self.rows.len() as isize - 1;
+        self.selected = (self.selected as isize + by).clamp(0, last) as usize;
+        true
+    }
+
+    fn jump(&self) {
+        let Some(agent) = self.rows.get(self.selected) else {
+            return;
+        };
+        if agent.is_current_session {
+            focus_pane_with_id(PaneId::Terminal(agent.pane_id), false, false);
+        } else {
+            switch_session_with_focus(
+                &agent.session,
+                agent.tab_position,
+                Some((agent.pane_id, false)),
+            );
+        }
+    }
+}

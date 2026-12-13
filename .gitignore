@@ -1,2 +1,4 @@
 *.backup-*
 target/
+plugins/*.wasm
+plugins/*.wasm.sha256

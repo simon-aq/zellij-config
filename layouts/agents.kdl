@@ -1,22 +1,30 @@
-// Default layout.
-//   top     Zellij's own one-line bar: session, mode and tabs, each tab marked by what its
-//           agents need (● needs you, ◐ working, ✓ done); on the right, what needs you across
-//           every session (click it, or Alt+i, for the attention inbox)
-//   left    the agents sidebar (plugins/agents-sidebar): one row per coding agent, in every
-//           session, needs-you first, with how long ago it last changed; click a row to jump
+// Default layout, like herdr's:
+//   left    the agents sidebar (plugins/agents-sidebar), full height: one row per coding
+//           agent, in every session, needs-you first, with how long ago it last changed;
+//           click a row to jump to that agent. Its right edge is the line between it and the
+//           terminals; its first row can show a badge naming the machine (host_label).
+//   top     the top bar (plugins/top-bar), above the terminals only: the tabs, flat, the
+//           current one highlighted; on the right what needs you and the session.
 // Agents report their state to Zellij through OSC 7501 (Claude Code does with no setup).
+// A tab needs an explicit `pane`: the template's `children` is where it goes.
 layout {
     default_tab_template {
-        pane size=1 borderless=true {
-            plugin location="compact-bar"
-        }
         pane split_direction="vertical" {
             pane size=36 borderless=true {
                 plugin location="file:~/.local/share/zellij/plugins/agents-sidebar.wasm"
             }
-            children
+            pane split_direction="horizontal" {
+                pane size=3 borderless=true {
+                    plugin location="file:~/.local/share/zellij/plugins/top-bar.wasm"
+                }
+                children
+            }
         }
     }
-    tab name="agents" focus=true
-    tab name="shell"
+    tab name="agents" focus=true {
+        pane
+    }
+    tab name="shell" {
+        pane
+    }
 }
