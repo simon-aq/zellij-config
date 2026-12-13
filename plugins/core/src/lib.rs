@@ -69,6 +69,16 @@ pub fn sort(agents: &mut [Agent]) {
     });
 }
 
+/// What a parent's child tasks add up to, for the one mark the parent shows: the state that
+/// matters most (needs you, then failed, then working); an agent at rest counts as done.
+/// None when there are no children.
+pub fn fold_state(states: &[State]) -> Option<State> {
+    states
+        .iter()
+        .map(|s| if *s == State::Idle { State::Done } else { *s })
+        .min()
+}
+
 /// How long ago `then_ms` was, in the fewest characters: `now`, `7m`, `3h`, `2d`.
 /// `now_label` replaces "now" (for example "ahora").
 pub fn age(now_ms: u64, then_ms: u64, now_label: &str) -> String {
@@ -456,6 +466,16 @@ mod tests {
             changed_ms,
             is_current_session: false,
         }
+    }
+
+    #[test]
+    fn children_fold_into_what_matters_most() {
+        use State::*;
+        assert_eq!(fold_state(&[]), None);
+        assert_eq!(fold_state(&[Done, Working, Idle]), Some(Working));
+        assert_eq!(fold_state(&[Working, NeedsYou, Failed]), Some(NeedsYou));
+        assert_eq!(fold_state(&[Done, Failed]), Some(Failed));
+        assert_eq!(fold_state(&[Idle, Idle]), Some(Done));
     }
 
     #[test]
