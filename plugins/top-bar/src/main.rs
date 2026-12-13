@@ -545,11 +545,20 @@ impl TopBar {
         let Some(panes) = self.panes.panes.get(&position) else {
             return;
         };
-        // Bars are tiled: a floating pane of this plugin is a ✕.
-        if panes
+        // Bars are tiled: a floating pane of this plugin is a ✕. With the floating panes hidden
+        // it goes (it is pinned, and Zellij keeps pinned panes on screen): the ✕ closes itself
+        // too, but this bar sees every tab change, the ✕ may not.
+        let buttons: Vec<u32> = panes
             .iter()
-            .any(|p| p.is_plugin && p.is_floating && p.plugin_url.as_deref() == Some(url.as_str()))
-        {
+            .filter(|p| {
+                p.is_plugin && p.is_floating && p.plugin_url.as_deref() == Some(url.as_str())
+            })
+            .map(|p| p.id)
+            .collect();
+        if !buttons.is_empty() {
+            if !tab.are_floating_panes_visible {
+                buttons.into_iter().for_each(close_plugin_pane);
+            }
             self.close_asked = false;
             return;
         }
