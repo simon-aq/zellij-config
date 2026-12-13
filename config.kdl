@@ -1,0 +1,22 @@
+// Zellij configuration. Only what differs from Zellij's defaults lives here.
+//
+// Locked by default: every key goes to the program in the pane (Claude Code, an editor,
+// a shell). Ctrl+g unlocks Zellij's own modes; Ctrl+g again locks.
+default_mode "locked"
+theme "catppuccin-mocha"
+default_layout "agents"
+show_startup_tips false
+show_release_notes false
+pane_frames true
+
+keybinds {
+    locked {
+        // Moving around works without unlocking.
+        bind "Alt Left" { MoveFocusOrTab "Left"; }
+        bind "Alt Right" { MoveFocusOrTab "Right"; }
+        bind "Alt Up" { MoveFocus "Up"; }
+        bind "Alt Down" { MoveFocus "Down"; }
+        bind "Ctrl Alt Right" { GoToNextTab; }
+        bind "Ctrl Alt Left" { GoToPreviousTab; }
+    }
+}
