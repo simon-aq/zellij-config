@@ -2,8 +2,9 @@
 # One task, one fresh Claude Code session in its own tab (or, with -r, in place of a pane: a
 # relay in the same tab; with -p, as a hidden floating pane in another pane's tab: a child task):
 # opens a new tab in a running Zellij session, with the same frame as the others (sidebar, bar),
-# running `claude -n "<name>"` and an optional first message. A task already open is never opened twice: if a Claude in the
-# session already has that name, or runs the given conversation, its tab is shown instead.
+# running `claude -n "<name>"` and an optional first message. A task already open is never
+# opened twice: if a Claude in the session already has that name, or runs the given conversation,
+# its tab is shown instead.
 #
 # The name reads `project: topic` (`core: tab bar`): the tab shows the topic, the sidebar
 # groups by session.
