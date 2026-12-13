@@ -19,14 +19,17 @@
 #       pane's place in the same tab, which keeps its name and position, and the pane is closed
 #       with whatever ran in it. Its Claude's flags (permission mode, model) carry over, and so
 #       does Remote Control (under the new name, even when it was turned on with /remote-control),
-#       unless ZJ_CLAUDE_FLAGS is set. The person sees the same tab with a fresh conversation.
+#       unless ZJ_CLAUDE_FLAGS is set (see start_flags in lib.sh). The person sees the same tab
+#       with a fresh conversation.
 #   -p  a terminal pane's number: a child task. The new Claude runs as a floating pane in that
 #       pane's tab, hidden, with focus left where it was: it works in parallel while the person
 #       stays on the parent. It is recorded as that pane's child (see children_dir in lib.sh),
 #       which is how the bar and the sidebar find it. Flags carry over from the parent's Claude,
 #       as in a relay.
-# Environment: ZELLIJ_BIN, ZJ_LAYOUT_DIRS (see lib.sh), ZJ_CLAUDE_FLAGS (flags for every new
-#              Claude, e.g. --dangerously-skip-permissions), ZJ_CLAUDE (the claude command)
+# Environment: ZELLIJ_BIN, ZJ_LAYOUT_DIRS (see lib.sh), ZJ_CLAUDE_NEW_FLAGS (flags for a Claude
+#              with no pane to take them from: a new tab, e.g. --dangerously-skip-permissions),
+#              ZJ_CLAUDE_FLAGS (flags for every new Claude: a relay or a child then carries
+#              nothing over, Remote Control included), ZJ_CLAUDE (the claude command)
 set -euo pipefail
 
 # shellcheck source=SCRIPTDIR/lib.sh
@@ -82,16 +85,7 @@ while IFS=$'\t' read -r pane pid; do
   fi
 done < <(claude_panes "$session_id")
 
-flags="${ZJ_CLAUDE_FLAGS:-}"
-from="${replace:-$parent}"
-if [ -n "$from" ] && [ -z "${ZJ_CLAUDE_FLAGS+set}" ]; then
-  # awk reads to the end: leaving early would kill claude_panes with SIGPIPE, and pipefail this.
-  pid="$(claude_panes "$session_id" | awk -F'\t' -v p="$from" '$1 == p && !n++ { print $2 }')"
-  if [ -n "$pid" ]; then
-    flags="$(claude_flags "$pid" noname)"
-    ! claude_remote "$pid" || flags+="--remote-control $(printf '%q' "$name") "
-  fi
-fi
+flags="$(start_flags "$session_id" "${replace:-$parent}" "$name")"
 flags="${flags% }"
 
 # The command keeps the message in its file, read when the pane starts: no quoting of the text.

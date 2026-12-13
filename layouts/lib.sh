@@ -121,6 +121,29 @@ claude_flags() {
   [ ${#out[@]} -eq 0 ] || printf '%q ' "${out[@]}"
 }
 
+# The flags a new Claude starts with, shell-quoted, given the session's id, the pane it takes
+# them from (a relay's or a child's; empty for a new tab) and the new Claude's name:
+#   - ZJ_CLAUDE_FLAGS when set: the same flags for every new Claude, nothing carried over;
+#   - else the flags of the Claude running in that pane (permission mode, model...), plus
+#     --remote-control under the new name when that Claude has Remote Control on;
+#   - else (a new tab, or no Claude in that pane) ZJ_CLAUDE_NEW_FLAGS.
+start_flags() {
+  local pid=""
+  if [ -n "${ZJ_CLAUDE_FLAGS+set}" ]; then
+    printf '%s' "$ZJ_CLAUDE_FLAGS"
+    return
+  fi
+  # awk reads to the end: leaving early would kill claude_panes with SIGPIPE, and pipefail this.
+  [ -z "$2" ] ||
+    pid="$(claude_panes "$1" | awk -F'\t' -v p="$2" '$1 == p && !n++ { print $2 }')"
+  if [ -z "$pid" ]; then
+    printf '%s' "${ZJ_CLAUDE_NEW_FLAGS:-}"
+    return
+  fi
+  claude_flags "$pid" noname
+  ! claude_remote "$pid" || printf -- '--remote-control %q' "$3"
+}
+
 # A KDL string.
 kdl() { local s="${1//\\/\\\\}"; printf '"%s"' "${s//\"/\\\"}"; }
 
