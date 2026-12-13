@@ -1,44 +1,14 @@
-// Default layout: a one-line status bar on top, in three zones.
-//   left    mode (LOCKED, NORMAL, PANE...) and session name
-//   centre  tabs
-//   right   CPU and RAM of the machine, clock
-// The bar is zjstatus (https://github.com/dj95/zjstatus); install.sh fetches it.
+// Default layout: Zellij's own one-line bar on top.
+//   left    session name, mode (LOCKED, NORMAL, PANE...) and tabs; each tab carries a marker
+//           for what its panes need: ● needs you, ◐ working, ✓ done
+//   right   what needs you across every session, eg. "● 1 need you · 1 running";
+//           click it, or press Alt+i, for the attention inbox
+// The markers come from Zellij 0.46's attention tracking: Claude Code and other agents
+// report their state through OSC 7501, so nothing has to be installed.
 layout {
     default_tab_template {
         pane size=1 borderless=true {
-            plugin location="file:~/.local/share/zellij/plugins/zjstatus.wasm" {
-                format_left   "{mode}#[fg=#89b4fa,bold] {session} "
-                format_center "{tabs}"
-                format_right  "#[fg=#a6adc8]{command_sys} #[fg=#f9e2af,bold]{datetime} "
-                format_space  ""
-                format_hide_on_overlength "true"
-                format_precedence "lrc"
-
-                border_enabled "false"
-                hide_frame_for_single_pane "false"
-
-                mode_locked  "#[bg=#45475a,fg=#cdd6f4,bold] LOCKED "
-                mode_normal  "#[bg=#a6e3a1,fg=#1e1e2e,bold] NORMAL "
-                mode_pane    "#[bg=#89b4fa,fg=#1e1e2e,bold] PANE "
-                mode_tab     "#[bg=#cba6f7,fg=#1e1e2e,bold] TAB "
-                mode_resize  "#[bg=#f9e2af,fg=#1e1e2e,bold] RESIZE "
-                mode_scroll  "#[bg=#94e2d5,fg=#1e1e2e,bold] SCROLL "
-                mode_session "#[bg=#f38ba8,fg=#1e1e2e,bold] SESSION "
-
-                tab_normal    "#[fg=#6c7086] {name} "
-                tab_active    "#[fg=#cdd6f4,bold,underline] {name} "
-                tab_separator "#[fg=#45475a]│"
-
-                // zjstatus runs commands without a shell, so call bash explicitly
-                command_sys_command    "bash -c \"$HOME/.config/zellij/scripts/sys.sh\""
-                command_sys_format     "{stdout}"
-                command_sys_interval   "5"
-                command_sys_rendermode "static"
-
-                datetime          "{format}"
-                datetime_format   "%H:%M"
-                datetime_timezone "Europe/Madrid"
-            }
+            plugin location="compact-bar"
         }
         children
     }
