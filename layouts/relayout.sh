@@ -144,11 +144,13 @@ say "started $next"
 clients() {
   "$zellij" -s "$1" action list-clients 2> /dev/null | tail -n +2 | grep -c . || true
 }
+# A session nobody is attached to has no terminal to move: it is simply replaced.
+attached="$(clients "$session")"
 if [ "${ZELLIJ_SESSION_ID:-}" = "$session_id" ]; then
   "$zellij" action switch-session "$next"
   for _ in $(seq 20); do [ "$(clients "$next")" -gt 0 ] && break; sleep 0.5; done
 fi
-if [ "$(clients "$next")" -eq 0 ]; then
+if [ "$attached" -gt 0 ] && [ "$(clients "$next")" -eq 0 ]; then
   say "no terminal moved to $next: click $next under spaces in the sidebar (or" \
     "'zellij action switch-session $next'), then close $session and rename $next to $session"
   exit 1
