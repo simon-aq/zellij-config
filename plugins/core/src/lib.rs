@@ -54,10 +54,12 @@ pub struct Agent {
     /// The tab's id in its session: it stays when tabs move.
     pub tab_id: usize,
     pub pane_id: u32,
-    /// The topic its pane's title gives (`core: claude-usage` gives `claude-usage`), if any.
+    /// What it works on: for a tab's agent the topic its pane's title gives (`core:
+    /// claude-usage` gives `claude-usage`), if any; for a child task its own name.
     pub topic: Option<String>,
     /// Whether it floats over its tab (a child task, as `zj-task --child` opens them), when
-    /// known: it is for the current session; Zellij does not say for the others.
+    /// known: always in the current session; in the others only for the child tasks that
+    /// zj-task recorded (see [`ChildRecord`]).
     pub floating: Option<bool>,
     pub state: State,
     /// When the agent last reported or changed state, in milliseconds since the Unix epoch.
@@ -260,8 +262,10 @@ impl Row {
 fn parent_pane(agent: &Agent, session: &[Agent]) -> Option<u32> {
     let tab = session.iter().filter(|a| a.tab_id == agent.tab_id);
     match agent.floating {
+        // Any agent of the tab that is not itself a child: in another session the tab's own
+        // agent is not known to be tiled, only not to be a recorded child.
         Some(true) => tab
-            .filter(|a| a.floating == Some(false))
+            .filter(|a| a.floating != Some(true))
             .map(|a| a.pane_id)
             .min(),
         Some(false) => None,
@@ -390,6 +394,54 @@ pub fn tab_name_from_title(title: &str) -> Option<String> {
     let (_, topic) = title.split_once(": ")?;
     let topic = topic.trim();
     (!topic.is_empty()).then(|| topic.to_owned())
+}
+
+/// A pane's title without what a program puts before it (Claude Code's `✳ `, a spinner).
+pub fn clean_title(title: &str) -> String {
+    title
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
+        .trim_end()
+        .to_owned()
+}
+
+/// A child task as `zj-task --child` recorded it in
+/// `~/.cache/zellij-config/children/<session id>/<pane>.json`: its pane, the tab it floats
+/// over, and its topic (the name without the project: `project-b: task 12: example`
+/// gives `task 12: example`, which is also what Zellij shows as the pane's title).
+/// Zellij says what floats only in the current session: in the others these tell the
+/// sidebar which agents are child tasks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChildRecord {
+    pub pane: u32,
+    pub tab_id: usize,
+    pub topic: String,
+}
+
+impl ChildRecord {
+    /// Whether this record is the agent in pane `pane` of tab `tab_id` titled `title`. Pane
+    /// and tab ids repeat across sessions and the records carry no session name, so the
+    /// title must match too.
+    pub fn is(&self, pane: u32, tab_id: usize, title: &str) -> bool {
+        self.pane == pane && self.tab_id == tab_id && clean_title(title) == self.topic
+    }
+}
+
+/// Every record in `cat`'s output of the records, one JSON object after another; a record
+/// that does not read is skipped.
+pub fn parse_child_records(text: &str) -> Vec<ChildRecord> {
+    serde_json::Deserializer::from_str(text)
+        .into_iter::<serde_json::Value>()
+        .map_while(Result::ok)
+        .filter_map(|record| {
+            let name = record["name"].as_str()?;
+            let topic = name.split_once(": ").map_or(name, |(_, topic)| topic);
+            Some(ChildRecord {
+                pane: u32::try_from(record["pane"].as_u64()?).ok()?,
+                tab_id: usize::try_from(record["parent_tab_id"].as_u64()?).ok()?,
+                topic: clean_title(topic),
+            })
+        })
+        .collect()
 }
 
 /// How much a line of KDL opens (+) or closes (-) braces, ignoring braces inside strings.
@@ -757,6 +809,72 @@ mod tests {
             tree(&agents),
             ["director", "  paridad OSS", "renamed by hand"]
         );
+    }
+
+    #[test]
+    fn in_other_sessions_recorded_children_hang_from_the_tabs_other_agent() {
+        // ACME's director after a relay: its pane is titled with the command line, so no title
+        // names the tab; the children are known from zj-task's records.
+        let mut director = in_tab(9, (1, "director"), "", None);
+        director.topic = None;
+        let agents = [
+            in_tab(
+                10,
+                (1, "director"),
+                "task 12: example",
+                Some(true),
+            ),
+            in_tab(5, (1, "director"), "paridad OSS", Some(true)),
+            director,
+            in_tab(7, (2, "Tab #3"), "", None),
+        ];
+        assert_eq!(
+            tree(&agents),
+            [
+                "director",
+                "  task 12: example",
+                "  paridad OSS",
+                "Tab #3"
+            ]
+        );
+    }
+
+    #[test]
+    fn child_records_are_read_from_zj_task_files() {
+        let text = r#"{
+  "pane": 10,
+  "name": "project-b: task 12: example",
+  "parent_pane": 9,
+  "parent_tab_id": 1,
+  "folder": "/home/me/projects/repos/app",
+  "card": null
+}
+{"pane": 6, "name": "core: prueba hijo", "parent_pane": 5, "parent_tab_id": 0}
+{"name": "no pane"}
+"#;
+        let records = parse_child_records(text);
+        assert_eq!(
+            records,
+            [
+                ChildRecord {
+                    pane: 10,
+                    tab_id: 1,
+                    topic: "task 12: example".into()
+                },
+                ChildRecord {
+                    pane: 6,
+                    tab_id: 0,
+                    topic: "prueba hijo".into()
+                },
+            ]
+        );
+        assert!(records[0].is(10, 1, "task 12: example"));
+        assert!(records[1].is(6, 0, "✳ prueba hijo"));
+        // Same pane and tab in another session, another task.
+        assert!(!records[1].is(6, 0, "core: job-hunting"));
+        assert!(!records[1].is(6, 1, "prueba hijo"));
+        assert_eq!(parse_child_records(""), []);
+        assert_eq!(clean_title("⠋ runbook incidentes "), "runbook incidentes");
     }
 
     #[test]

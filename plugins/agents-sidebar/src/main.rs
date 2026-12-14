@@ -7,8 +7,10 @@
 //!   and under it one row per agent: a state icon (a spinner while it works), the tab, and how
 //!   long ago it last changed, right-aligned. A tab's child tasks (agents floating over it, as
 //!   `zj-task --child` opens them) hang one level further in, under the tab's own agent, each
-//!   by its own name. Click a row, or focus the sidebar and press Enter, to jump to that agent,
-//!   in whatever session it runs; click a session to switch.
+//!   by its own name (in other sessions, where Zellij does not say what floats, the children
+//!   are the ones zj-task recorded in ~/.cache/zellij-config/children/). Click a row, or focus
+//!   the sidebar and press Enter, to jump to that agent, in whatever session it runs; click a
+//!   session to switch.
 //! - at the bottom, Claude's usage limits: the five-hour window and the week, each as ten
 //!   blocks of 10% (green, then amber, then red), the share used and when it resets. Read every
 //!   20 seconds from a file a Claude Code statusline script writes (Claude Code gives the
@@ -39,9 +41,10 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agents_core::{
-    age, age_columns, filled_blocks, group_by_session, layout_child, parse_system, parse_usage,
-    parse_utc_offset, reset_label, sort, system_meters, tab_name_from_title, text_width, truncate,
-    Agent, State, System, Usage, SPINNER, SYSTEM_SCRIPT,
+    age, age_columns, clean_title, filled_blocks, group_by_session, layout_child,
+    parse_child_records, parse_system, parse_usage, parse_utc_offset, reset_label, sort,
+    system_meters, tab_name_from_title, text_width, truncate, Agent, ChildRecord, State, System,
+    Usage, SPINNER, SYSTEM_SCRIPT,
 };
 use zellij_tile::prelude::*;
 
@@ -196,6 +199,9 @@ struct Sidebar {
     slow_label: String,
     /// The position of the tab this sidebar sits in, once Zellij has said.
     my_tab: Option<usize>,
+    /// The child tasks zj-task recorded, read with the machine's load: in other sessions they
+    /// are the only way to tell a child from its tab's agent.
+    children: Vec<ChildRecord>,
 }
 
 /// What a click on a line of the sidebar does.
@@ -325,6 +331,12 @@ impl ZellijPlugin for Sidebar {
                 self.usage = usage;
                 changed
             }
+            Event::RunCommandResult(_, stdout, _, context) if context.contains_key("children") => {
+                let children = parse_child_records(&String::from_utf8_lossy(&stdout));
+                let changed = children != self.children;
+                self.children = children;
+                changed && self.refresh()
+            }
             Event::RunCommandResult(_, stdout, _, context) if context.contains_key("system") => {
                 let system = parse_system(&String::from_utf8_lossy(&stdout));
                 let changed = system != self.system;
@@ -387,8 +399,7 @@ impl ZellijPlugin for Sidebar {
         sessions.sort();
         if self.permitted && !sessions.is_empty() {
             lines.push(title("spaces"));
-            lines.push((String::new(), 0));
-            targets.extend([Target::Nothing, Target::Nothing]);
+            targets.push(Target::Nothing);
             for (name, current) in sessions {
                 let state = self
                     .rows
@@ -436,8 +447,7 @@ impl ZellijPlugin for Sidebar {
         ));
         targets.push(Target::Nothing);
         lines.push(title("agents"));
-        lines.push((String::new(), 0));
-        targets.extend([Target::Nothing, Target::Nothing]);
+        targets.push(Target::Nothing);
         if !self.permitted {
             lines.push((format!(" {}waiting for permission{RESET}", fg(DIM)), 23));
             targets.push(Target::Nothing);
@@ -585,8 +595,8 @@ impl Sidebar {
         );
     }
 
-    /// Reads the machine's load again, at most every SYSTEM_SECS seconds. The answer comes as
-    /// a RunCommandResult.
+    /// Reads the machine's load, and zj-task's records of child tasks, again, at most every
+    /// SYSTEM_SECS seconds. The answers come as RunCommandResults.
     fn read_system(&mut self) {
         if !self.due(self.system_read_ms, SYSTEM_SECS) {
             return;
@@ -596,15 +606,22 @@ impl Sidebar {
             &["sh", "-c", SYSTEM_SCRIPT],
             BTreeMap::from([("system".to_owned(), String::new())]),
         );
+        run_command(
+            &[
+                "sh",
+                "-c",
+                r#"cat "$HOME"/.cache/zellij-config/children/*/*.json 2>/dev/null"#,
+            ],
+            BTreeMap::from([("children".to_owned(), String::new())]),
+        );
     }
 
-    /// The bottom of the sidebar: a rule, then Claude's usage and the machine, each a title,
-    /// a blank line, its bars and a blank line. Empty while neither has been read.
+    /// The bottom of the sidebar: a rule, then Claude's usage and the machine, each a title
+    /// right above its bars and a blank line after them. Empty while neither has been read.
     fn bottom_lines(&self, width: usize) -> Vec<(String, usize)> {
         let mut lines = vec![];
         if let Some(usage) = self.usage {
             lines.push(section_title(&self.usage_title, None, width));
-            lines.push((String::new(), 0));
             let now = (now_ms() / 1000) as i64;
             for (label, limit) in [("5h", usage.five_hour), ("7d", usage.seven_day)] {
                 let Some(limit) = limit else { continue };
@@ -630,7 +647,6 @@ impl Sidebar {
                     (format!("{} {stall:.0}%", self.slow_label), colour)
                 });
             lines.push(section_title(&self.system_title, slow, width));
-            lines.push((String::new(), 0));
             for meter in system_meters(&system) {
                 let share = format!("{:.0}%", meter.share.min(999.0));
                 lines.push(bar_line(
@@ -688,7 +704,12 @@ impl Sidebar {
                     tab_position: Some(*tab_position),
                     tab_id,
                     pane_id: pane.id,
-                    topic: tab_name_from_title(&pane.title),
+                    // A child task's pane is titled with its own name, as zj-task gave it.
+                    topic: if pane.is_floating {
+                        Some(clean_title(&pane.title)).filter(|t| !t.is_empty())
+                    } else {
+                        tab_name_from_title(&pane.title)
+                    },
                     floating: Some(pane.is_floating),
                     state,
                     changed_ms: record.updated_ms,
@@ -710,6 +731,10 @@ impl Sidebar {
             let PaneId::Terminal(pane_id) = item.item.pane_id else {
                 continue;
             };
+            let child = self
+                .children
+                .iter()
+                .find(|c| c.is(pane_id, item.item.tab_id, &item.item.pane_title));
             let state = match item.item.attention.status {
                 AttentionStatus::NeedsYou => State::NeedsYou,
                 AttentionStatus::Failed => State::Failed,
@@ -723,8 +748,10 @@ impl Sidebar {
                 tab_position: None,
                 tab_id: item.item.tab_id,
                 pane_id,
-                topic: tab_name_from_title(&item.item.pane_title),
-                floating: None,
+                topic: child
+                    .map(|c| c.topic.clone())
+                    .or_else(|| tab_name_from_title(&item.item.pane_title)),
+                floating: child.map(|_| true),
                 state,
                 changed_ms: item.item.attention.changed_ms,
                 is_current_session: false,
