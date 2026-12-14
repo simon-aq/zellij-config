@@ -90,16 +90,21 @@ if [ -n "$close" ]; then
     echo "task: $child (pane $close) was already closed"
     exit 0
   fi
-  case "$status" in
-    Working | NeedsYou)
-      echo "task: $child (pane $close) is $([ "$status" = Working ] && echo still working ||
-        echo waiting for an answer): close it once it has reported" >&2
-      exit 4 ;;
-  esac
   pids=()
   while IFS=$'\t' read -r pane pid; do
     [ "$pane" = "$close" ] && pids+=("$pid")
   done < <(claude_panes "$session_id")
+  # Zellij keeps the last status a pane reported: a Claude killed while it worked (the OOM
+  # killer, 2026-12-14) leaves "Working" on a pane that holds only a shell. Only a live Claude
+  # can still be working or waiting.
+  case "$status" in
+    Working | NeedsYou)
+      if [ ${#pids[@]} -gt 0 ]; then
+        echo "task: $child (pane $close) is $([ "$status" = Working ] && echo still working ||
+          echo waiting for an answer): close it once it has reported" >&2
+        exit 4
+      fi ;;
+  esac
   conversation=""
   if [ ${#pids[@]} -gt 0 ]; then
     conversation="$(claude_field "${pids[0]}" sessionId)"
