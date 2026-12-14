@@ -65,6 +65,10 @@ pub struct Agent {
     /// When the agent last reported or changed state, in milliseconds since the Unix epoch.
     pub changed_ms: u64,
     pub is_current_session: bool,
+    /// What the agent last said about itself with its state, as [`status_note`] reads it
+    /// (`PR 432 verified; ready to merge`): the sidebar shows it under a child task, so its
+    /// parent can tell one that waits on someone from one that has nothing left to do.
+    pub note: Option<String>,
 }
 
 /// Rows in priority order: by state (needs you first), then the most recent change first,
@@ -245,9 +249,16 @@ pub struct Row {
 }
 
 impl Row {
+    /// Whether the row is a child task: one hanging from its tab's agent, or one whose parent
+    /// is not listed (in another session an idle agent is not reported, so a child of an idle
+    /// parent stands alone in its session).
+    pub fn is_task(&self) -> bool {
+        self.child || self.agent.floating == Some(true)
+    }
+
     /// What the row is called: a tab's agent by its tab, a child task by its own topic.
     pub fn label(&self) -> &str {
-        match (&self.agent.topic, self.child) {
+        match (&self.agent.topic, self.is_task()) {
             (Some(topic), true) => topic,
             _ => &self.agent.tab,
         }
@@ -394,6 +405,18 @@ pub fn tab_name_from_title(title: &str) -> Option<String> {
     let (_, topic) = title.split_once(": ")?;
     let topic = topic.trim();
     (!topic.is_empty()).then(|| topic.to_owned())
+}
+
+/// The note in a state report, on one line: Claude Code reports `done: PR 432 verified`, or
+/// only the message once Zellij has split the state off. A bare state (`done`, `working`)
+/// says nothing and gives none.
+pub fn status_note(text: &str) -> Option<String> {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let note = match text.split_once(": ") {
+        Some((state, rest)) if State::from_program_state(state).is_some() => rest,
+        _ => text.as_str(),
+    };
+    (!note.is_empty() && State::from_program_state(note).is_none()).then(|| note.to_owned())
 }
 
 /// A pane's title without what a program puts before it (Claude Code's `✳ `, a spinner).
@@ -760,6 +783,7 @@ mod tests {
             state,
             changed_ms,
             is_current_session: false,
+            note: None,
         }
     }
 
@@ -796,6 +820,16 @@ mod tests {
             tree(&agents),
             ["director", "  runbook", "  paridad OSS", "macundales"]
         );
+    }
+
+    #[test]
+    fn a_child_whose_parent_is_not_listed_keeps_its_own_name() {
+        // Another session's director is idle, so not reported: its children stand alone.
+        let agents = [
+            in_tab(13, (1, "director"), "134: CSV forecast", Some(true)),
+            in_tab(6, (1, "director"), "runbook", Some(true)),
+        ];
+        assert_eq!(tree(&agents), ["134: CSV forecast", "runbook"]);
     }
 
     #[test]
@@ -891,12 +925,12 @@ mod tests {
     }
 
     #[test]
-    fn a_floating_agent_in_a_tab_with_no_agent_of_its_own_stands_alone() {
+    fn a_floating_agent_in_a_tab_with_no_agent_of_its_own_stands_alone_by_its_name() {
         let agents = [
             in_tab(7, (1, "bash"), "paridad OSS", Some(true)),
             in_tab(4, (2, "macundales"), "macundales", Some(false)),
         ];
-        assert_eq!(tree(&agents), ["bash", "macundales"]);
+        assert_eq!(tree(&agents), ["paridad OSS", "macundales"]);
     }
 
     #[test]
@@ -1288,6 +1322,25 @@ Filesystem 1024-blocks Used Available Capacity Mounted on
         assert_eq!(reset_label(1797181200, now, 3600, &days()), "18:00");
         assert_eq!(reset_label(1797573600, now, 3600, &days()), "Fri 07:00");
         assert_eq!(reset_label(now - 1, now, 3600, &days()), "");
+    }
+
+    #[test]
+    fn a_status_note_drops_the_state_and_keeps_one_line() {
+        assert_eq!(
+            status_note("done: PR 432 verified;\n ready to merge").as_deref(),
+            Some("PR 432 verified; ready to merge")
+        );
+        assert_eq!(
+            status_note("esperan tu sí (P17)").as_deref(),
+            Some("esperan tu sí (P17)")
+        );
+        assert_eq!(
+            status_note("note: kept whole").as_deref(),
+            Some("note: kept whole")
+        );
+        assert_eq!(status_note("done"), None);
+        assert_eq!(status_note("working"), None);
+        assert_eq!(status_note("  "), None);
     }
 
     #[test]

@@ -44,8 +44,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agents_core::{
     age, age_columns, clean_title, filled_blocks, group_by_session, layout_child,
     parse_child_records, parse_system, parse_usage, parse_utc_offset, reset_label, sort,
-    system_meters, tab_name_from_title, text_width, time_left, truncate, Agent, ChildRecord, State,
-    System, Usage, SPINNER, SYSTEM_SCRIPT,
+    status_note, system_meters, tab_name_from_title, text_width, time_left, truncate, Agent,
+    ChildRecord, State, System, Usage, SPINNER, SYSTEM_SCRIPT,
 };
 use zellij_tile::prelude::*;
 
@@ -526,6 +526,32 @@ impl ZellijPlugin for Sidebar {
                     row.width(),
                 ));
                 targets.push(Target::Agent(index));
+                // Under a child task, what it last said (waits on someone, or nothing left),
+                // dimmed, level with its name, the tree's lines carried down beside it.
+                if let Some(note) = agent.note.as_deref().filter(|_| member.is_task()) {
+                    let own_line = if last { " " } else { "│" };
+                    // Level with the name: under a parent, its line carried down too.
+                    let lead = if member.child {
+                        let parent_line = if rest.iter().any(|r| !r.child) {
+                            "│"
+                        } else {
+                            " "
+                        };
+                        format!(" {parent_line}  {own_line}    ")
+                    } else {
+                        format!(" {own_line}    ")
+                    };
+                    let note = truncate(note, width.saturating_sub(text_width(&lead) + 1));
+                    lines.push((
+                        format!(
+                            "{background}{}{lead}{RESET}{background}{}{note}{RESET}",
+                            fg(EDGE_COLOUR),
+                            fg(DIM),
+                        ),
+                        text_width(&lead) + text_width(&note),
+                    ));
+                    targets.push(Target::Agent(index));
+                }
                 index += 1;
             }
         }
@@ -721,6 +747,7 @@ impl Sidebar {
                     state,
                     changed_ms: record.updated_ms,
                     is_current_session: true,
+                    note: record.msg.as_deref().and_then(status_note),
                 });
             }
         }
@@ -762,6 +789,7 @@ impl Sidebar {
                 state,
                 changed_ms: item.item.attention.changed_ms,
                 is_current_session: false,
+                note: status_note(&item.item.attention.text),
             });
         }
 
