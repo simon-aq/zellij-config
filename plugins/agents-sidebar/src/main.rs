@@ -12,7 +12,8 @@
 //!   the sidebar and press Enter, to jump to that agent, in whatever session it runs; click a
 //!   session to switch.
 //! - at the bottom, Claude's usage limits: the five-hour window and the week, each as ten
-//!   blocks of 10% (green, then amber, then red), the share used and when it resets. Read every
+//!   blocks of 10% (green, then amber, then red), the share used and when it resets: how long
+//!   until then for the five hours (`2h 05m`), the local day and hour for the week. Read every
 //!   20 seconds from a file a Claude Code statusline script writes (Claude Code gives the
 //!   limits to statusline scripts on subscription plans); the section is left out without it.
 //! - under it, the machine: cpu (the one-minute load against the CPUs), ram (MemAvailable
@@ -43,8 +44,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agents_core::{
     age, age_columns, clean_title, filled_blocks, group_by_session, layout_child,
     parse_child_records, parse_system, parse_usage, parse_utc_offset, reset_label, sort,
-    system_meters, tab_name_from_title, text_width, truncate, Agent, ChildRecord, State, System,
-    Usage, SPINNER, SYSTEM_SCRIPT,
+    system_meters, tab_name_from_title, text_width, time_left, truncate, Agent, ChildRecord, State,
+    System, Usage, SPINNER, SYSTEM_SCRIPT,
 };
 use zellij_tile::prelude::*;
 
@@ -633,7 +634,13 @@ impl Sidebar {
                 } else {
                     "--%".to_owned()
                 };
-                let reset = reset_label(limit.resets_at, now, self.utc_offset, &self.day_names);
+                // The five hours as time left, which reads the same in any time zone; the
+                // week as a local day and hour, which time left would make long.
+                let reset = if label == "5h" {
+                    time_left(limit.resets_at, now)
+                } else {
+                    reset_label(limit.resets_at, now, self.utc_offset, &self.day_names)
+                };
                 lines.push(bar_line(label, used, &share, &reset, width));
             }
             lines.push((String::new(), 0));

@@ -606,6 +606,19 @@ pub fn reset_label(resets_at: i64, now: i64, utc_offset: i64, days: &[String; 7]
     format!("{} {time}", days[weekday])
 }
 
+/// How long until a limit resets, in hours and minutes (`2h 05m`, `45m`), so it reads the same
+/// in any time zone; empty once it has passed. Rounds up: one second left still shows `1m`.
+pub fn time_left(resets_at: i64, now: i64) -> String {
+    if resets_at <= now {
+        return String::new();
+    }
+    let minutes = (resets_at - now + 59) / 60;
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m}m"),
+        (h, m) => format!("{h}h {m:02}m"),
+    }
+}
+
 /// Prints what [`parse_system`] reads, from /proc and df only: cheap enough to run every few
 /// seconds on a busy machine. A file the kernel lacks (no PSI under WSL) only drops its line.
 pub const SYSTEM_SCRIPT: &str =
@@ -1275,5 +1288,16 @@ Filesystem 1024-blocks Used Available Capacity Mounted on
         assert_eq!(reset_label(1797181200, now, 3600, &days()), "18:00");
         assert_eq!(reset_label(1797573600, now, 3600, &days()), "Fri 07:00");
         assert_eq!(reset_label(now - 1, now, 3600, &days()), "");
+    }
+
+    #[test]
+    fn time_left_is_hours_and_minutes_rounded_up() {
+        let now = 1797175860;
+        assert_eq!(time_left(now + 2 * 3600 + 5 * 60, now), "2h 05m");
+        assert_eq!(time_left(now + 4 * 3600 + 59 * 60 + 1, now), "5h 00m");
+        assert_eq!(time_left(now + 45 * 60, now), "45m");
+        assert_eq!(time_left(now + 1, now), "1m");
+        assert_eq!(time_left(now, now), "");
+        assert_eq!(time_left(now - 1, now), "");
     }
 }
