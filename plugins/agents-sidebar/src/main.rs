@@ -5,8 +5,10 @@
 //!   most urgent state of its agents; click one to switch to it.
 //! - agents, from the middle down: a tree with one branch per session (the most urgent first)
 //!   and under it one row per agent: a state icon (a spinner while it works), the tab, and how
-//!   long ago it last changed, right-aligned. Click a row, or focus the sidebar and press
-//!   Enter, to jump to that agent, in whatever session it runs; click a session to switch.
+//!   long ago it last changed, right-aligned. A tab's child tasks (agents floating over it, as
+//!   `zj-task --child` opens them) hang one level further in, under the tab's own agent, each
+//!   by its own name. Click a row, or focus the sidebar and press Enter, to jump to that agent,
+//!   in whatever session it runs; click a session to switch.
 //! - at the bottom, Claude's usage limits: the five-hour window and the week, each as ten
 //!   blocks of 10% (green, then amber, then red), the share used and when it resets. Read every
 //!   20 seconds from a file a Claude Code statusline script writes (Claude Code gives the
@@ -31,7 +33,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agents_core::{
     age, age_columns, filled_blocks, group_by_session, layout_child, parse_usage, parse_utc_offset,
-    reset_label, sort, text_width, truncate, Agent, State, Usage, SPINNER,
+    reset_label, sort, tab_name_from_title, text_width, truncate, Agent, State, Usage, SPINNER,
 };
 use zellij_tile::prelude::*;
 
@@ -358,17 +360,29 @@ impl ZellijPlugin for Sidebar {
                 1 + text_width(&name),
             ));
             targets.push(Target::Session(session.clone()));
-            for (k, agent) in members.iter().enumerate() {
-                let branch = if k + 1 == members.len() {
-                    "└─"
+            for (k, member) in members.iter().enumerate() {
+                let agent = &member.agent;
+                // The last row at its own level gets the corner; a child task also continues
+                // its parent's line, unless its parent is the last of the session.
+                let rest = &members[k + 1..];
+                let last = if member.child {
+                    !rest.first().is_some_and(|r| r.child)
                 } else {
-                    "├─"
+                    !rest.iter().any(|r| !r.child)
+                };
+                let corner = if last { "└─" } else { "├─" };
+                let branch = if member.child {
+                    let parent_last = !rest.iter().any(|r| !r.child);
+                    format!("{}  {corner}", if parent_last { " " } else { "│" })
+                } else {
+                    corner.to_owned()
                 };
                 let row = layout_child(
-                    &agent.tab,
+                    member.label(),
                     &age(now, agent.changed_ms, &self.now_label),
                     age_cols,
                     width,
+                    member.child,
                 );
                 let icon = if agent.state == State::Working {
                     SPINNER[self.frame]
@@ -512,7 +526,7 @@ impl Sidebar {
     fn ordered_agents(&self) -> Vec<Agent> {
         group_by_session(&self.agents())
             .into_iter()
-            .flat_map(|(_, members)| members)
+            .flat_map(|(_, rows)| rows.into_iter().map(|row| row.agent))
             .collect()
     }
 
@@ -526,12 +540,9 @@ impl Sidebar {
 
         // The current session: every pane whose program reports a state, idle included.
         for (tab_position, panes) in &self.panes.panes {
-            let tab_name = self
-                .tabs
-                .iter()
-                .find(|t| t.position == *tab_position)
-                .map(|t| t.name.clone())
-                .unwrap_or_default();
+            let tab = self.tabs.iter().find(|t| t.position == *tab_position);
+            let tab_name = tab.map(|t| t.name.clone()).unwrap_or_default();
+            let tab_id = tab.map_or(usize::MAX - *tab_position, |t| t.tab_id);
             for pane in panes.iter().filter(|p| !p.is_plugin && !p.exited) {
                 let Some(record) = pane.program_status.iter().find(|r| r.is_root()) else {
                     continue;
@@ -547,7 +558,10 @@ impl Sidebar {
                     session: current.clone(),
                     tab: tab_name.clone(),
                     tab_position: Some(*tab_position),
+                    tab_id,
                     pane_id: pane.id,
+                    topic: tab_name_from_title(&pane.title),
+                    floating: Some(pane.is_floating),
                     state,
                     changed_ms: record.updated_ms,
                     is_current_session: true,
@@ -579,7 +593,10 @@ impl Sidebar {
                 session: item.session.clone(),
                 tab: item.item.tab_name.clone(),
                 tab_position: None,
+                tab_id: item.item.tab_id,
                 pane_id,
+                topic: tab_name_from_title(&item.item.pane_title),
+                floating: None,
                 state,
                 changed_ms: item.item.attention.changed_ms,
                 is_current_session: false,

@@ -49,7 +49,14 @@ pub struct Agent {
     pub tab: String,
     /// Position of the tab in its session, when known (it is for the current session).
     pub tab_position: Option<usize>,
+    /// The tab's id in its session: it stays when tabs move.
+    pub tab_id: usize,
     pub pane_id: u32,
+    /// The topic its pane's title gives (`core: claude-usage` gives `claude-usage`), if any.
+    pub topic: Option<String>,
+    /// Whether it floats over its tab (a child task, as `zj-task --child` opens them), when
+    /// known: it is for the current session; Zellij does not say for the others.
+    pub floating: Option<bool>,
     pub state: State,
     /// When the agent last reported or changed state, in milliseconds since the Unix epoch.
     pub changed_ms: u64,
@@ -226,9 +233,83 @@ pub fn fit_tab_names(names: &[&str], extra: &[usize], room: usize) -> Vec<String
         .collect()
 }
 
+/// One row of the sidebar's tree: a tab's own agent, or a child task hanging from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub agent: Agent,
+    pub child: bool,
+}
+
+impl Row {
+    /// What the row is called: a tab's agent by its tab, a child task by its own topic.
+    pub fn label(&self) -> &str {
+        match (&self.agent.topic, self.child) {
+            (Some(topic), true) => topic,
+            _ => &self.agent.tab,
+        }
+    }
+}
+
+/// The pane of the agent a child task hangs from, among the agents of one session: the agent
+/// of its tab itself, when the tab has one. In the current session a child is an agent that
+/// floats, and the tab's own agent is tiled. Other sessions do not say what floats: there the
+/// tab's own agent is the one the tab is named after (the top bar names a tab after the topic
+/// of its tiled agent), and the other agents of that tab hang from it.
+fn parent_pane(agent: &Agent, session: &[Agent]) -> Option<u32> {
+    let tab = session.iter().filter(|a| a.tab_id == agent.tab_id);
+    match agent.floating {
+        Some(true) => tab
+            .filter(|a| a.floating == Some(false))
+            .map(|a| a.pane_id)
+            .min(),
+        Some(false) => None,
+        None => {
+            let names_tab = |a: &Agent| a.topic.as_deref() == Some(a.tab.as_str());
+            if names_tab(agent) {
+                return None;
+            }
+            tab.filter(|a| names_tab(a)).map(|a| a.pane_id).min()
+        }
+    }
+}
+
+/// One session's agents, already in row order, as a tree: each tab's agent followed by its
+/// child tasks. A family goes where its most urgent member would go, so a child that needs you
+/// brings its parent up with it.
+fn nest(sorted: &[Agent]) -> Vec<Row> {
+    let parents: Vec<Option<u32>> = sorted.iter().map(|a| parent_pane(a, sorted)).collect();
+    let mut rows = vec![];
+    let mut placed: Vec<u32> = vec![];
+    for (agent, parent) in sorted.iter().zip(&parents) {
+        let root = parent.unwrap_or(agent.pane_id);
+        if placed.contains(&root) {
+            continue;
+        }
+        placed.push(root);
+        let family = sorted.iter().zip(&parents);
+        for (member, _) in family
+            .clone()
+            .filter(|(a, p)| p.is_none() && a.pane_id == root)
+        {
+            rows.push(Row {
+                agent: member.clone(),
+                child: false,
+            });
+        }
+        for (member, _) in family.filter(|(_, p)| **p == Some(root)) {
+            rows.push(Row {
+                agent: member.clone(),
+                child: true,
+            });
+        }
+    }
+    rows
+}
+
 /// Agents grouped by session, for the sidebar's tree: the session with the most urgent agent
-/// first (then the most recent change), and inside each session its agents in row order.
-pub fn group_by_session(agents: &[Agent]) -> Vec<(String, Vec<Agent>)> {
+/// first (then the most recent change), and inside each session its agents in row order, each
+/// tab's child tasks right under the tab's agent.
+pub fn group_by_session(agents: &[Agent]) -> Vec<(String, Vec<Row>)> {
     let mut sorted = agents.to_vec();
     sort(&mut sorted);
     let mut groups: Vec<(String, Vec<Agent>)> = vec![];
@@ -242,10 +323,15 @@ pub fn group_by_session(agents: &[Agent]) -> Vec<(String, Vec<Agent>)> {
         }
     }
     groups
+        .into_iter()
+        .map(|(session, members)| (session, nest(&members)))
+        .collect()
 }
 
 /// Columns before a tab name in the tree: " ├─ ● ".
 pub const BRANCH_COLS: usize = 6;
+/// Columns a child task's row is indented by, under its tab's agent: " │  ├─ ● ".
+pub const CHILD_INDENT_COLS: usize = 3;
 
 /// One agent under its session in the tree, already cut to fit: the plugin adds the branch,
 /// the icon and the colours.
@@ -256,24 +342,38 @@ pub const BRANCH_COLS: usize = 6;
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChildLayout {
+    /// Columns before the branch: CHILD_INDENT_COLS for a child task, else none.
+    pub indent: usize,
     pub tab: String,
     /// Blanks between the tab name and the age, the gap included.
     pub pad: usize,
     pub age: String,
 }
 
-pub fn layout_child(tab: &str, age: &str, age_cols: usize, width: usize) -> ChildLayout {
-    let room = width.saturating_sub(BRANCH_COLS + GAP_COLS + age_cols + TRAIL_COLS);
+pub fn layout_child(
+    tab: &str,
+    age: &str,
+    age_cols: usize,
+    width: usize,
+    child: bool,
+) -> ChildLayout {
+    let indent = if child { CHILD_INDENT_COLS } else { 0 };
+    let room = width.saturating_sub(indent + BRANCH_COLS + GAP_COLS + age_cols + TRAIL_COLS);
     let tab = truncate(tab, room);
     let age = truncate(age, age_cols);
     let pad = room - tab.width() + GAP_COLS + age_cols - age.width();
-    ChildLayout { tab, pad, age }
+    ChildLayout {
+        indent,
+        tab,
+        pad,
+        age,
+    }
 }
 
 impl ChildLayout {
     /// Total width once drawn, from the branch to the trailing blank.
     pub fn width(&self) -> usize {
-        BRANCH_COLS + self.tab.width() + self.pad + self.age.width() + TRAIL_COLS
+        self.indent + BRANCH_COLS + self.tab.width() + self.pad + self.age.width() + TRAIL_COLS
     }
 }
 
@@ -461,11 +561,84 @@ mod tests {
             session: session.into(),
             tab: tab.into(),
             tab_position: None,
+            tab_id: 0,
             pane_id: 0,
+            topic: None,
+            floating: None,
             state,
             changed_ms,
             is_current_session: false,
         }
+    }
+
+    /// An agent of session "ACME": pane, tab id and name, its title's topic, floating or not.
+    fn in_tab(pane: u32, tab: (usize, &str), topic: &str, floating: Option<bool>) -> Agent {
+        Agent {
+            tab_id: tab.0,
+            pane_id: pane,
+            topic: Some(topic.into()),
+            floating,
+            ..agent("ACME", tab.1, State::Idle, u64::from(pane))
+        }
+    }
+
+    fn tree(agents: &[Agent]) -> Vec<String> {
+        group_by_session(agents)
+            .iter()
+            .flat_map(|(_, rows)| rows)
+            .map(|r| format!("{}{}", if r.child { "  " } else { "" }, r.label()))
+            .collect()
+    }
+
+    #[test]
+    fn child_tasks_hang_from_their_tabs_agent_by_their_own_names() {
+        let director = (1, "director");
+        let agents = [
+            in_tab(7, director, "paridad OSS", Some(true)),
+            in_tab(3, director, "director", Some(false)),
+            in_tab(9, director, "runbook", Some(true)),
+            in_tab(4, (2, "macundales"), "macundales", Some(false)),
+        ];
+        // Newest change first: 9, 7, 4, 3; the family goes where its first member falls.
+        assert_eq!(
+            tree(&agents),
+            ["director", "  runbook", "  paridad OSS", "macundales"]
+        );
+    }
+
+    #[test]
+    fn a_child_that_needs_you_brings_its_tab_up() {
+        let mut child = in_tab(7, (1, "director"), "paridad OSS", Some(true));
+        child.state = State::NeedsYou;
+        child.changed_ms = 0;
+        let agents = [
+            in_tab(4, (2, "macundales"), "macundales", Some(false)),
+            in_tab(3, (1, "director"), "director", Some(false)),
+            child,
+        ];
+        assert_eq!(tree(&agents), ["director", "  paridad OSS", "macundales"]);
+    }
+
+    #[test]
+    fn in_other_sessions_the_tab_is_named_after_its_own_agent() {
+        let agents = [
+            in_tab(7, (1, "director"), "paridad OSS", None),
+            in_tab(3, (1, "director"), "director", None),
+            in_tab(4, (2, "renamed by hand"), "macundales", None),
+        ];
+        assert_eq!(
+            tree(&agents),
+            ["director", "  paridad OSS", "renamed by hand"]
+        );
+    }
+
+    #[test]
+    fn a_floating_agent_in_a_tab_with_no_agent_of_its_own_stands_alone() {
+        let agents = [
+            in_tab(7, (1, "bash"), "paridad OSS", Some(true)),
+            in_tab(4, (2, "macundales"), "macundales", Some(false)),
+        ];
+        assert_eq!(tree(&agents), ["bash", "macundales"]);
     }
 
     #[test]
@@ -691,7 +864,7 @@ mod tests {
         ]);
         let names: Vec<(&str, Vec<&str>)> = groups
             .iter()
-            .map(|(s, a)| (s.as_str(), a.iter().map(|a| a.tab.as_str()).collect()))
+            .map(|(s, rows)| (s.as_str(), rows.iter().map(Row::label).collect()))
             .collect();
         assert_eq!(
             names,
@@ -708,13 +881,15 @@ mod tests {
             ("bash", "ahora"),
             ("a-very-long-tab-name-for-the-tree", "12m"),
         ] {
-            let row = layout_child(tab, age, 5, 35);
-            assert_eq!(row.width(), 35, "{tab}");
-            assert_eq!(row.age, age);
-            assert!(row.pad >= GAP_COLS);
+            for child in [false, true] {
+                let row = layout_child(tab, age, 5, 35, child);
+                assert_eq!(row.width(), 35, "{tab}");
+                assert_eq!(row.age, age);
+                assert!(row.pad >= GAP_COLS);
+            }
         }
         assert!(
-            layout_child("a-very-long-tab-name-for-the-tree", "1m", 5, 35)
+            layout_child("a-very-long-tab-name-for-the-tree", "1m", 5, 35, false)
                 .tab
                 .ends_with('…')
         );
