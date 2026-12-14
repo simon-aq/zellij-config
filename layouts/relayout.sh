@@ -133,8 +133,10 @@ for pid in "${pids[@]}"; do
 done
 say "Claude sessions ended"
 
+# The new server gets a scope of its own (server_scope in lib.sh), not this script's.
+server_scope "$session"
 (cd "$HOME" && env -u ZELLIJ -u ZELLIJ_SESSION_NAME -u ZELLIJ_SESSION_ID -u ZELLIJ_PANE_ID \
-  "$zellij" --layout "$new_layout" attach --create-background "$next")
+  "${server_scope[@]}" "$zellij" --layout "$new_layout" attach --create-background "$next")
 for _ in $(seq 20); do
   session_exists "$next" && break
   sleep 0.5

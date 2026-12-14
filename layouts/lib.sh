@@ -236,3 +236,23 @@ record_launch() {
     > "$launches.$$"
   mv "$launches.$$" "$launches"
 }
+
+# Zellij starts a session's server from the client that asks for it, so the server lands in the
+# client's cgroup. Under tmux that is the pane's tmux-spawn scope, which server caps at 4G, and
+# every server started from that pane then shares the cap with everything its panes run. On
+# 2026-12-14 that shared cap OOM-killed Claudes twice.
+# server_scope DESCRIPTION sets the array server_scope to a prefix that runs the client in a
+# systemd scope of its own, so a server it starts stays there: memory cap ZJ_SERVER_MEMORY_MAX
+# (default 8G), swap ZJ_SERVER_SWAP_MAX (512M), and OOMPolicy=continue (the kernel killing one
+# process leaves the rest running). The scope is named zellij-<date>-<pid>, so
+# `systemctl --user list-units 'zellij-*'` lists them. Empty when the user's systemd cannot make
+# a scope: the client then runs as before.
+# shellcheck disable=SC2034 # read by the scripts that source this
+server_scope() {
+  server_scope=()
+  systemd-run --user --scope --quiet --collect true > /dev/null 2>&1 || return 0
+  server_scope=(systemd-run --user --scope --quiet --collect
+    --unit="zellij-$(date +%Y%m%d-%H%M%S)-$$" --description="zellij: $1"
+    -p MemoryMax="${ZJ_SERVER_MEMORY_MAX:-8G}" -p MemorySwapMax="${ZJ_SERVER_SWAP_MAX:-512M}"
+    -p OOMPolicy=continue --)
+}
