@@ -13,6 +13,12 @@
 //!   of them (Zellij's own, under the pointer: nothing moves; Esc or a click elsewhere closes
 //!   it); pick one to show it floating over the tab. A ✕ on its top-right corner, a click
 //!   outside it, or a click on the current tab hides it again, back on the parent;
+//! - right-click a tab to close it: it turns red (`✕ close`, plus `working` when one of its
+//!   agents is in the middle of something) for three seconds; a click on it then closes it
+//!   without losing what its Claudes were doing. Each Claude in its panes is ended the way
+//!   /exit ends it, so its SessionEnd hooks run (they can park its work card), the bar waits
+//!   up to 30 s for them to leave (layouts/close-tab.sh, built into the plugin), then closes
+//!   the tab. A click anywhere else, or three seconds, leaves the tab as it was;
 //! - on the right: how many agents need you or failed, across every session; the input mode,
 //!   only while it is not the default locked mode; the session name; and a badge with the
 //!   machine's name, so it is always clear which server this is.
@@ -24,6 +30,9 @@
 //!   host_label       "my-server"         badge text; no badge when empty
 //!   needs_you_label  "need you"
 //!   failed_label     "failed"
+//!   close_label      "✕ close"           a tab waiting for the click that closes it
+//!   working_label    "working"           added to it when one of its agents is busy
+//!   closing_label    "closing…"          the tab while its Claudes leave
 //!   role             "close"             internal: this instance is the ✕ of a shown child
 
 use std::collections::BTreeMap;
@@ -60,6 +69,16 @@ const PLUS_COLS: usize = 2 * TAB_PAD + 1;
 const CHILD_NAME_COLS: usize = 40;
 /// Columns of the ✕ on a shown child.
 const CLOSE_COLS: usize = 5;
+/// How long a right-clicked tab stays red, waiting for the click that closes it.
+const CLOSE_CONFIRM_SECS: f64 = 3.0;
+/// How long to wait for the Claudes of a closing tab to leave before closing it anyway (Zellij
+/// then hangs them up, which also runs their SessionEnd hooks, with less time to finish).
+const CLOSE_WAIT_SECS: &str = "30";
+/// Ends the Claudes under some panes the way /exit does and waits for them. Built in, so the
+/// bar needs nothing installed and always runs the version it was built with.
+const CLOSE_SCRIPT: &str = include_str!("../../../layouts/close-tab.sh");
+/// The key of the context a close script's result comes back with: the tab's id.
+const CLOSE_CONTEXT: &str = "close_tab";
 
 fn fg((r, g, b): Rgb) -> String {
     format!("\u{1b}[38;2;{r};{g};{b}m")
@@ -182,6 +201,15 @@ fn close_coordinates(child: &PaneInfo) -> Option<(usize, usize, FloatingPaneCoor
     Some((x, y, coordinates))
 }
 
+/// A tab asked to close with a right-click: red until a click on it confirms, for
+/// CLOSE_CONFIRM_SECS.
+#[derive(Clone, Copy)]
+struct Closing {
+    tab_id: usize,
+    /// Confirmed: its Claudes are being ended, and it closes when they are gone.
+    confirmed: bool,
+}
+
 /// The marker a tab gets, if its agent needs something from you.
 fn tab_marker(tab: &TabInfo) -> Option<(&'static str, Rgb)> {
     if tab.attention.muted {
@@ -199,6 +227,9 @@ struct TopBar {
     host_label: String,
     needs_you_label: String,
     failed_label: String,
+    close_label: String,
+    working_label: String,
+    closing_label: String,
     session: String,
     mode: Option<InputMode>,
     tabs: Vec<TabInfo>,
@@ -230,6 +261,11 @@ struct TopBar {
     is_close: bool,
     /// Where this ✕ was last moved to.
     close_at: Option<(usize, usize)>,
+    /// The tab asked to close with a right-click, if any.
+    closing: Option<Closing>,
+    /// Confirmation timers set and not fired yet: the last one to fire, with the close still
+    /// unconfirmed, leaves the tab as it was.
+    timers: usize,
 }
 
 register_plugin!(TopBar);
@@ -242,18 +278,29 @@ impl ZellijPlugin for TopBar {
                 .cloned()
                 .unwrap_or_else(|| default.to_owned())
         };
-        self.configuration = ["host_label", "needs_you_label", "failed_label"]
-            .iter()
-            .filter_map(|key| Some((key.to_string(), configuration.get(*key)?.clone())))
-            .collect();
+        self.configuration = [
+            "host_label",
+            "needs_you_label",
+            "failed_label",
+            "close_label",
+            "working_label",
+            "closing_label",
+        ]
+        .iter()
+        .filter_map(|key| Some((key.to_string(), configuration.get(*key)?.clone())))
+        .collect();
         self.host_label = get("host_label", "");
         self.needs_you_label = get("needs_you_label", "need you");
         self.failed_label = get("failed_label", "failed");
+        self.close_label = get("close_label", "✕ close");
+        self.working_label = get("working_label", "working");
+        self.closing_label = get("closing_label", "closing…");
         self.is_close = get("role", "") == "close";
         request_permission(&[
             PermissionType::ReadApplicationState,
             PermissionType::ChangeApplicationState,
             PermissionType::OpenTerminalsOrPlugins,
+            PermissionType::RunCommands,
         ]);
         if self.is_close {
             subscribe(&[
@@ -272,6 +319,8 @@ impl ZellijPlugin for TopBar {
             EventType::PaneUpdate,
             EventType::Mouse,
             EventType::PromptResult,
+            EventType::Timer,
+            EventType::RunCommandResult,
         ]);
     }
 
@@ -291,6 +340,11 @@ impl ZellijPlugin for TopBar {
             }
             Event::TabUpdate(tabs) => {
                 self.tabs = tabs;
+                if let Some(closing) = self.closing {
+                    if !self.tabs.iter().any(|t| t.tab_id == closing.tab_id) {
+                        self.closing = None;
+                    }
+                }
                 self.name_tabs();
                 self.ensure_close();
                 true
@@ -326,6 +380,34 @@ impl ZellijPlugin for TopBar {
                 if usize::try_from(row).is_ok_and(|r| r < self.band_rows) =>
             {
                 self.click(column)
+            }
+            Event::Mouse(Mouse::RightClick(row, column))
+                if usize::try_from(row).is_ok_and(|r| r < self.band_rows) =>
+            {
+                self.right_click(column)
+            }
+            Event::Timer(_) => {
+                self.timers = self.timers.saturating_sub(1);
+                if self.timers == 0 && self.closing.is_some_and(|c| !c.confirmed) {
+                    self.closing = None;
+                    return true;
+                }
+                false
+            }
+            Event::RunCommandResult(_, _, _, context) => {
+                let Some(tab_id) = context
+                    .get(CLOSE_CONTEXT)
+                    .and_then(|id| id.parse::<usize>().ok())
+                else {
+                    return false;
+                };
+                // Whatever the script says: a Claude still there after the wait is hung up by
+                // Zellij, which runs its SessionEnd hooks too.
+                close_tab_with_id(tab_id as u64);
+                if self.closing.is_some_and(|c| c.tab_id == tab_id) {
+                    self.closing = None;
+                }
+                true
             }
             Event::PromptResult(id, result) => {
                 if let Some((_, position)) = self.menu.filter(|(m, _)| *m == id) {
@@ -378,18 +460,27 @@ impl ZellijPlugin for TopBar {
         right.append(place.clone());
 
         let tabs: Vec<&TabInfo> = self.tabs.iter().collect();
-        let names: Vec<&str> = tabs.iter().map(|t| t.name.as_str()).collect();
+        // A tab asked to close shows what a click on it does instead of its name.
+        let labels: Vec<String> = tabs.iter().map(|t| self.tab_label(t)).collect();
+        let names: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let closing: Vec<bool> = tabs.iter().map(|t| self.is_closing(t)).collect();
+        let markers: Vec<Option<(&str, Rgb)>> = tabs
+            .iter()
+            .zip(&closing)
+            .map(|(t, closing)| tab_marker(t).filter(|_| !closing))
+            .collect();
         let children: Vec<Vec<Child>> = tabs.iter().map(|t| self.children(t.position)).collect();
         let extra: Vec<usize> = tabs
             .iter()
             .zip(&children)
-            .map(|(t, kids)| {
+            .zip(&markers)
+            .map(|((_, kids), marker)| {
                 let fold = if kids.is_empty() {
                     0
                 } else {
                     text_width(&fold_label(kids.len()))
                 };
-                2 * TAB_PAD + TAB_GAP + if tab_marker(t).is_some() { 2 } else { 0 } + fold
+                2 * TAB_PAD + TAB_GAP + if marker.is_some() { 2 } else { 0 } + fold
             })
             .collect();
         let mut room = cols.saturating_sub(left.width + right.width + PLUS_COLS);
@@ -403,22 +494,35 @@ impl ZellijPlugin for TopBar {
         let mut line = left;
         self.spans.clear();
         self.folds.clear();
-        for (((tab, name), extra), kids) in tabs.iter().zip(&names).zip(&extra).zip(&children) {
+        let entries = tabs
+            .iter()
+            .zip(&names)
+            .zip(&extra)
+            .zip(&children)
+            .zip(closing.iter().zip(&markers));
+        for ((((tab, name), extra), kids), (&closing, marker)) in entries {
             if line.width + text_width(name) + extra + PLUS_COLS + right.width > cols {
                 break;
             }
             let start = line.width;
-            let (fg_colour, bg_colour) = if tab.active {
+            let (fg_colour, bg_colour) = if closing {
+                (CRUST, RED)
+            } else if tab.active {
                 (CRUST, BLUE)
             } else {
                 (SUBTEXT, SURFACE0)
             };
             line.push(&" ".repeat(TAB_PAD), None, Some(bg_colour), false);
-            if let Some((marker, colour)) = tab_marker(tab) {
+            if let Some((marker, colour)) = *marker {
                 let colour = if tab.active { CRUST } else { colour };
                 line.push(&format!("{marker} "), Some(colour), Some(bg_colour), true);
             }
-            line.push(name, Some(fg_colour), Some(bg_colour), tab.active);
+            line.push(
+                name,
+                Some(fg_colour),
+                Some(bg_colour),
+                tab.active || closing,
+            );
             line.push(&" ".repeat(TAB_PAD), None, Some(bg_colour), false);
             self.spans.push((start, line.width, tab.position));
             if let Some(fold) = fold_state(&kids.iter().map(|k| k.state).collect::<Vec<_>>()) {
@@ -482,14 +586,27 @@ impl TopBar {
         kids
     }
 
-    /// A click on the band: a `▾N` opens the menu of its children, a tab is gone to (the
-    /// current one, with floating panes on screen, hides them: back to the parent), the + opens
-    /// a new tab.
+    /// A click on the band: on a tab asked to close, closes it (anywhere else it leaves that
+    /// tab as it was); a `▾N` opens the menu of its children, a tab is gone to (the current one,
+    /// with floating panes on screen, hides them: back to the parent), the + opens a new tab.
     fn click(&mut self, column: usize) -> bool {
         let within = |s: usize, e: usize| (s..e).contains(&column);
+        // A tab waiting to close: a click on it closes it, a click anywhere else leaves it.
+        let mut redraw = false;
+        if let Some(closing) = self.closing.filter(|c| !c.confirmed) {
+            if self
+                .tab_at(column)
+                .is_some_and(|t| t.tab_id == closing.tab_id)
+            {
+                self.confirm_close();
+                return true;
+            }
+            self.closing = None;
+            redraw = true;
+        }
         if let Some(&(_, _, position)) = self.folds.iter().find(|f| within(f.0, f.1)) {
             self.open_menu(position);
-            return false;
+            return redraw;
         }
         if let Some(&(_, _, position)) = self.spans.iter().find(|t| within(t.0, t.1)) {
             match self.tabs.iter().find(|t| t.position == position) {
@@ -501,7 +618,105 @@ impl TopBar {
         } else if self.plus.is_some_and(|(s, e)| within(s, e)) {
             self.open_new_tab();
         }
-        false
+        redraw
+    }
+
+    /// The tab drawn at a column of the band, if any.
+    fn tab_at(&self, column: usize) -> Option<&TabInfo> {
+        let &(_, _, position) = self.spans.iter().find(|t| (t.0..t.1).contains(&column))?;
+        self.tabs.iter().find(|t| t.position == position)
+    }
+
+    fn is_closing(&self, tab: &TabInfo) -> bool {
+        self.closing.is_some_and(|c| c.tab_id == tab.tab_id)
+    }
+
+    /// What a tab shows: its name, or, asked to close, what a click on it does.
+    fn tab_label(&self, tab: &TabInfo) -> String {
+        match self.closing.filter(|c| c.tab_id == tab.tab_id) {
+            None => tab.name.clone(),
+            Some(c) if c.confirmed => self.closing_label.clone(),
+            Some(_) if self.tab_working(tab.position) => {
+                format!("{} · {}", self.close_label, self.working_label)
+            }
+            Some(_) => self.close_label.clone(),
+        }
+    }
+
+    /// Whether an agent in a tab, tiled or floating, is in the middle of something.
+    fn tab_working(&self, position: usize) -> bool {
+        self.panes
+            .panes
+            .get(&position)
+            .into_iter()
+            .flatten()
+            .filter(|p| !p.is_plugin && !p.exited)
+            .filter_map(|p| {
+                let record = p.program_status.iter().find(|r| r.is_root())?;
+                State::from_program_state(record.state.as_ref()?.as_str())
+            })
+            .any(|state| state == State::Working)
+    }
+
+    /// A right-click on a tab asks to close it: it turns red, and a click on it within
+    /// CLOSE_CONFIRM_SECS closes it. A right-click anywhere else leaves it. Nothing changes while
+    /// a tab is already closing.
+    fn right_click(&mut self, column: usize) -> bool {
+        if self.closing.is_some_and(|c| c.confirmed) {
+            return false;
+        }
+        let Some(tab_id) = self.tab_at(column).map(|t| t.tab_id) else {
+            return self.closing.take().is_some();
+        };
+        self.closing = Some(Closing {
+            tab_id,
+            confirmed: false,
+        });
+        self.timers += 1;
+        set_timeout(CLOSE_CONFIRM_SECS);
+        true
+    }
+
+    /// Closes the tab asked to close, keeping what its Claudes were doing: each one is ended
+    /// as /exit ends it (close-tab.sh, run with the processes of the tab's panes), and the tab
+    /// is closed when the script answers (a RunCommandResult with CLOSE_CONTEXT).
+    fn confirm_close(&mut self) {
+        let Some(closing) = self.closing.as_mut() else {
+            return;
+        };
+        closing.confirmed = true;
+        let tab_id = closing.tab_id;
+        let position = self
+            .tabs
+            .iter()
+            .find(|t| t.tab_id == tab_id)
+            .map(|t| t.position);
+        let pids: Vec<String> = position
+            .and_then(|position| self.panes.panes.get(&position))
+            .into_iter()
+            .flatten()
+            .filter(|p| !p.is_plugin && !p.exited)
+            .filter_map(|p| get_pane_pid(PaneId::Terminal(p.id)).ok())
+            .map(|pid| pid.to_string())
+            .collect();
+        if pids.is_empty() {
+            self.closing = None;
+            close_tab_with_id(tab_id as u64);
+            return;
+        }
+        let mut command = vec![
+            "bash",
+            "-c",
+            CLOSE_SCRIPT,
+            "close-tab.sh",
+            "-w",
+            CLOSE_WAIT_SECS,
+        ];
+        command.extend(pids.iter().map(String::as_str));
+        run_command(
+            &command,
+            BTreeMap::from([(CLOSE_CONTEXT.to_owned(), tab_id.to_string())]),
+        );
     }
 
     /// The children of a tab as a menu under the pointer (Zellij's prompt popup). The answer
