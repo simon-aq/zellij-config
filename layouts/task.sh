@@ -9,8 +9,17 @@
 # The name reads `project: topic` (`core: tab bar`): the tab shows the topic, the sidebar
 # groups by session.
 #
+# A new Claude opens only when the machine has room for it (room_for_claude in lib.sh: memory,
+# stalls, CPU load, disk), counting the Claudes opened in the last ten minutes as still growing.
+# Without room nothing opens: it says what is short and exits with 3. A relay needs no room, as
+# it takes the place of the Claude it replaces. Each new Claude runs in its own systemd scope,
+# with a memory ceiling (ZJ_CLAUDE_MEMORY_MAX, default 4G; swap ZJ_CLAUDE_SWAP_MAX, 512M): when
+# what it runs takes too much, the kernel kills inside that scope and the Claudes beside it keep
+# their memory. Without the scope all of them share the Zellij server's cgroup.
+#
 # Usage: layouts/task.sh [-s session] [-C folder] [-m message-file] [-o conversation-id]
 #                        [-r pane | -p pane] name
+#        layouts/task.sh -R [-C folder]      how many more Claudes fit now; exits 3 when none
 #   -s  session to open the tab in (default: the session this runs in)
 #   -C  folder the Claude starts in (default: the current folder)
 #   -m  file whose text is the first message (it must start with plain text, not < or [)
@@ -29,15 +38,16 @@
 # Environment: ZELLIJ_BIN, ZJ_LAYOUT_DIRS (see lib.sh), ZJ_CLAUDE_NEW_FLAGS (flags for a Claude
 #              with no pane to take them from: a new tab, e.g. --dangerously-skip-permissions),
 #              ZJ_CLAUDE_FLAGS (flags for every new Claude: a relay or a child then carries
-#              nothing over, Remote Control included), ZJ_CLAUDE (the claude command)
+#              nothing over, Remote Control included), ZJ_CLAUDE (the claude command),
+#              ZJ_TASK_FORCE=1 (open without room: Simón's call, never an agent's)
 set -euo pipefail
 
 # shellcheck source=SCRIPTDIR/lib.sh
 . "$(dirname "$(realpath "$0")")/lib.sh"
 die() { echo "task: $*" >&2; exit 2; }
 
-session="" folder="$PWD" message="" open_id="" replace="" parent=""
-while getopts "s:C:m:o:r:p:" opt; do
+session="" folder="$PWD" message="" open_id="" replace="" parent="" room_only=""
+while getopts "s:C:m:o:r:p:R" opt; do
   case "$opt" in
     s) session="$OPTARG" ;;
     C) folder="$OPTARG" ;;
@@ -45,10 +55,15 @@ while getopts "s:C:m:o:r:p:" opt; do
     o) open_id="$OPTARG" ;;
     r) replace="${OPTARG#terminal_}" ;;
     p) parent="${OPTARG#terminal_}" ;;
+    R) room_only=1 ;;
     *) die "usage: task.sh [-s session] [-C folder] [-m message-file] [-o conversation-id] [-r pane | -p pane] name" ;;
   esac
 done
 shift $((OPTIND - 1))
+if [ -n "$room_only" ]; then
+  room_for_claude "$folder" || exit 3
+  exit 0
+fi
 name="${1:-}"
 [ -n "$name" ] || die "give the task a name, like 'core: tab bar'"
 session="${session:-$(current_session)}"
@@ -85,11 +100,29 @@ while IFS=$'\t' read -r pane pid; do
   fi
 done < <(claude_panes "$session_id")
 
+if [ -z "$replace" ] && [ -z "${ZJ_TASK_FORCE:-}" ]; then
+  room="$(room_for_claude "$folder")" || {
+    echo "task: no room for another Claude now: ${room#room for 0 more Claude(s): }." >&2
+    echo "task: wait until a Claude finishes, or close one, and try again (task.sh -R tells when)." >&2
+    echo "task: ZJ_TASK_FORCE=1 opens it anyway: that is Simón's call; an agent asks him first." >&2
+    exit 3
+  }
+fi
+
 flags="$(start_flags "$session_id" "${replace:-$parent}" "$name")"
 flags="${flags% }"
 
+# Its own scope (see the top), when the user's systemd can make one.
+scope=""
+if systemd-run --user --scope --quiet --collect true > /dev/null 2>&1; then
+  scope="systemd-run --user --scope --quiet --collect --description=$(printf '%q' "claude: $name")"
+  scope+=" -p MemoryMax=${ZJ_CLAUDE_MEMORY_MAX:-4G} -p MemorySwapMax=${ZJ_CLAUDE_SWAP_MAX:-512M}"
+  # Without this systemd stops the whole scope, the Claude too, when the kernel kills one process.
+  scope+=" -p OOMPolicy=continue -- "
+fi
+
 # The command keeps the message in its file, read when the pane starts: no quoting of the text.
-command="${ZJ_CLAUDE:-claude} ${flags}${flags:+ }-n $(printf '%q' "$name")"
+command="${scope}${ZJ_CLAUDE:-claude} ${flags}${flags:+ }-n $(printf '%q' "$name")"
 [ -z "$message" ] || command+=" \"\$(cat $(printf '%q' "$(realpath "$message")"))\""
 command+="; exec bash"
 topic="${name#*: }"
@@ -138,6 +171,7 @@ if [ -n "$parent" ]; then
       card: (if $card == "" then null else $card end), opened: (now | todate)}' \
     > "$dir/.$pane.json"
   mv "$dir/.$pane.json" "$dir/$pane.json"
+  record_launch
   echo "task: $topic runs as a hidden floating pane in tab $tab, child of pane $parent ($folder)"
   exit 0
 fi
@@ -153,4 +187,5 @@ printf '            args "-ic" %s\n        }\n    }\n' "$(kdl "$command")" >> "$
 layout_with_tabs "$layout" "$tab_kdl" > "$new_layout" ||
   die "could not read the layout block in $layout"
 "$zellij" -s "$session" action new-tab --layout "$new_layout" > /dev/null
+record_launch
 echo "task: opened tab $topic in $session ($folder)"

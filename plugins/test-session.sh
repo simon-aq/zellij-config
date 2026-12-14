@@ -56,8 +56,8 @@ case "$command" in
     [ ! -e "$dir" ] || { echo "$name: already running (stop it first)" >&2; exit 1; }
     mkdir -p "$dir/cache/zellij" "$dir/sock"
     echo "$cols $rows" > "$dir/size"
-    # Every plugin of the layout, granted everything.
-    grep -oE 'location="file:[^"]+"' "$layout" | sed 's/^location="file://; s/"$//' | sort -u |
+    # Every plugin of the layout, granted everything (a layout may have none).
+    { grep -oE 'location="file:[^"]+"' "$layout" || true; } | sed 's/^location="file://; s/"$//' | sort -u |
       while read -r url; do
         printf '"%s" {\n' "${url/#\~/$HOME}"
         printf '    %s\n' ChangeApplicationState FullHdAccess InterceptInput \

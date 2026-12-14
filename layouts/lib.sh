@@ -58,8 +58,10 @@ claude_panes() {
   for file in "$claude_dir"/sessions/*.json; do
     [ -f "$file" ] || continue
     pid="$(jq -r '.pid // empty' "$file")"
-    [ -n "$pid" ] && [ -r "/proc/$pid/environ" ] || continue
-    env="$(tr '\0' '\n' < "/proc/$pid/environ")"
+    [ -n "$pid" ] || continue
+    # Unreadable even when -r says yes: a process that is gone, or one that is not dumpable
+    # (claude -p run by a timer is one).
+    env="$(tr '\0' '\n' 2> /dev/null < "/proc/$pid/environ")" || continue
     grep -qxF "ZELLIJ_SESSION_ID=$1" <<< "$env" || continue
     printf '%s\t%s\n' "$(sed -n 's/^ZELLIJ_PANE_ID=//p' <<< "$env")" "$pid"
   done
@@ -172,4 +174,65 @@ layout_with_tabs() {
     }
     END { if (!inserted) exit 1 }
   ' "$1"
+}
+
+# Room for one more Claude: task.sh asks before it opens one. On 2026-12-14 a Claude opened
+# three others in the same second; each ran npm ci and a test suite, and six minutes later the
+# kernel was killing processes, the Claude that opened them among them. A Claude at work needs
+# about 1.5 GiB at its peak: itself (~250 MB) and what it runs (npm ci or a test suite, up to
+# ~1 GB). One opened less than ten minutes ago has not reached its peak yet, so its share still
+# counts as taken.
+#
+# room_for_claude [folder]: prints the figures on one line, and how many more Claudes fit;
+# returns 1 when there is no room. Short means any of:
+#   - memory: the smaller of the machine's available memory and what the user's cgroup still
+#     allows (its limit less its working set; page cache it can drop does not count);
+#   - stalls (PSI, share of the last 10 s in which every task waited): memory over 10%, disk
+#     I/O over 20%;
+#   - CPU: load over 1.5 per CPU;
+#   - disk: under 5 GiB free where the Claude starts.
+# Environment: ZJ_CLAUDE_RESERVE_MIB (default 1536); ZJ_ROOM_PROC (/proc) and ZJ_ROOM_CGROUP
+# (the user's slice) for tests.
+launches="$log_dir/launches"   # one line per Claude opened by task.sh: its epoch second
+room_for_claude() {
+  local folder="${1:-$PWD}" proc="${ZJ_ROOM_PROC:-/proc}" reserve="${ZJ_CLAUDE_RESERVE_MIB:-1536}"
+  local cg="${ZJ_ROOM_CGROUP:-/sys/fs/cgroup/user.slice/user-$(id -u).slice}"
+  local now young=0 avail max used cpus load mem_stall io_stall disk fits short=""
+  now="$(date +%s)"
+  [ ! -f "$launches" ] || young="$(awk -v t=$((now - 600)) '$1 > t { n++ } END { print n + 0 }' "$launches")"
+  avail="$(awk '/^MemAvailable:/ { print int($2 / 1024) }' "$proc/meminfo")"
+  max="$(cat "$cg/memory.max" 2> /dev/null || echo max)"
+  if [[ "$max" =~ ^[0-9]+$ ]]; then
+    used="$(awk -v cur="$(cat "$cg/memory.current")" '$1 == "inactive_file" { cur -= $2 }
+      END { print int(cur / 1048576) }' "$cg/memory.stat")"
+    (( max / 1048576 - used >= avail )) || avail=$(( max / 1048576 - used ))
+  fi
+  cpus="$(nproc)"
+  load="$(cut -d' ' -f1 "$proc/loadavg")"
+  mem_stall="$(awk '/^full/ { sub("avg10=", "", $2); print int($2) }' "$proc/pressure/memory")"
+  io_stall="$(awk '/^full/ { sub("avg10=", "", $2); print int($2) }' "$proc/pressure/io")"
+  disk="$(df -Pk "$folder" | awk 'NR == 2 { print int($4 / 1048576) }')"
+
+  fits=$(( avail / reserve - young ))
+  (( fits > 0 )) || { fits=0; short+=", memory"; }
+  (( mem_stall <= 10 )) || { fits=0; short+=", memory stalls"; }
+  (( io_stall <= 20 )) || { fits=0; short+=", disk stalls"; }
+  awk -v l="$load" -v c="$cpus" 'BEGIN { exit !(l > 1.5 * c) }' && { fits=0; short+=", CPU"; }
+  (( disk >= 5 )) || { fits=0; short+=", disk space"; }
+
+  printf 'room for %d more Claude(s): %s GiB of memory free, %s GiB per Claude, %d opened in the last 10 min; load %s on %d CPUs; stalls: memory %d%%, disk %d%%; %d GiB of disk free%s\n' \
+    "$fits" "$(awk -v m="$avail" 'BEGIN { printf "%.1f", m / 1024 }')" \
+    "$(awk -v m="$reserve" 'BEGIN { printf "%.1f", m / 1024 }')" "$young" "$load" "$cpus" \
+    "$mem_stall" "$io_stall" "$disk" "${short:+ (short: ${short#, })}"
+  (( fits > 0 ))
+}
+
+# Notes a Claude opened now, for room_for_claude; lines older than an hour are dropped.
+record_launch() {
+  local now
+  now="$(date +%s)"
+  mkdir -p "$log_dir"
+  { [ ! -f "$launches" ] || awk -v t=$((now - 3600)) '$1 > t' "$launches"; echo "$now"; } \
+    > "$launches.$$"
+  mv "$launches.$$" "$launches"
 }
