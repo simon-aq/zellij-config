@@ -20,6 +20,7 @@
 # Usage: layouts/task.sh [-s session] [-C folder] [-m message-file] [-o conversation-id]
 #                        [-r pane | -p pane] name
 #        layouts/task.sh -R [-C folder]      how many more Claudes fit now; exits 3 when none
+#        layouts/task.sh -k pane [-s session] close a child task that is done
 #   -s  session to open the tab in (default: the session this runs in)
 #   -C  folder the Claude starts in (default: the current folder)
 #   -m  file whose text is the first message (it must start with plain text, not < or [)
@@ -35,6 +36,11 @@
 #       stays on the parent. It is recorded as that pane's child (see children_dir in lib.sh),
 #       which is how the bar and the sidebar find it. Flags carry over from the parent's Claude,
 #       as in a relay.
+#   -k  a child task's pane number: close it. Whoever opened it closes it once it has acted on
+#       the child's last report and nothing waits on the child any more; children nobody closes
+#       pile up and keep their memory. Only a pane recorded as a child is closed, and not while
+#       it works or waits for an answer (exit 4). Its Claude ends the way /exit ends it, so its
+#       SessionEnd hooks park its work card first; claude --resume reopens it.
 # Environment: ZELLIJ_BIN, ZJ_LAYOUT_DIRS (see lib.sh), ZJ_CLAUDE_NEW_FLAGS (flags for a Claude
 #              with no pane to take them from: a new tab, e.g. --dangerously-skip-permissions),
 #              ZJ_CLAUDE_FLAGS (flags for every new Claude: a relay or a child then carries
@@ -46,8 +52,8 @@ set -euo pipefail
 . "$(dirname "$(realpath "$0")")/lib.sh"
 die() { echo "task: $*" >&2; exit 2; }
 
-session="" folder="$PWD" message="" open_id="" replace="" parent="" room_only=""
-while getopts "s:C:m:o:r:p:R" opt; do
+session="" folder="$PWD" message="" open_id="" replace="" parent="" room_only="" close=""
+while getopts "s:C:m:o:r:p:Rk:" opt; do
   case "$opt" in
     s) session="$OPTARG" ;;
     C) folder="$OPTARG" ;;
@@ -56,6 +62,7 @@ while getopts "s:C:m:o:r:p:R" opt; do
     r) replace="${OPTARG#terminal_}" ;;
     p) parent="${OPTARG#terminal_}" ;;
     R) room_only=1 ;;
+    k) close="${OPTARG#terminal_}" ;;
     *) die "usage: task.sh [-s session] [-C folder] [-m message-file] [-o conversation-id] [-r pane | -p pane] name" ;;
   esac
 done
@@ -64,12 +71,55 @@ if [ -n "$room_only" ]; then
   room_for_claude "$folder" || exit 3
   exit 0
 fi
+if [ -n "$close" ]; then
+  [[ "$close" =~ ^[0-9]+$ ]] || die "-k takes a terminal pane's number"
+  session="${session:-$(current_session)}"
+  [ -n "$session" ] || die "name a session with -s, or run this inside one"
+  session_exists "$session" || die "no running session named $session"
+  session_id="$(id_of_name "$session")"
+  [ -n "$session_id" ] || die "cannot find the id of session $session yet: try again in a second"
+  record="$children_dir/$session_id/$close.json"
+  # Never a tab's own Claude, nor a pane zj-task did not open as a child.
+  [ -f "$record" ] || die "pane $close is not a child task in $session"
+  child="$(jq -r '.name // "child"' "$record")"
+  status="$("$zellij" -s "$session" action list-panes -a -j |
+    jq -r --argjson p "$close" \
+      '.[] | select((.is_plugin | not) and .id == $p) | .attention.status // "none"')"
+  if [ -z "$status" ]; then
+    rm -f "$record"
+    echo "task: $child (pane $close) was already closed"
+    exit 0
+  fi
+  case "$status" in
+    Working | NeedsYou)
+      echo "task: $child (pane $close) is $([ "$status" = Working ] && echo still working ||
+        echo waiting for an answer): close it once it has reported" >&2
+      exit 4 ;;
+  esac
+  pids=()
+  while IFS=$'\t' read -r pane pid; do
+    [ "$pane" = "$close" ] && pids+=("$pid")
+  done < <(claude_panes "$session_id")
+  conversation=""
+  if [ ${#pids[@]} -gt 0 ]; then
+    conversation="$(claude_field "${pids[0]}" sessionId)"
+    "$(dirname "$(realpath "$0")")/close-tab.sh" "${pids[@]}" > /dev/null ||
+      die "the Claude in pane $close did not end within 30 seconds; the pane stays open"
+  fi
+  "$zellij" -s "$session" action close-pane -p "terminal_$close" > /dev/null
+  rm -f "$record"
+  echo "task: closed $child (pane $close)${conversation:+; claude --resume $conversation reopens it}"
+  exit 0
+fi
 name="${1:-}"
 [ -n "$name" ] || die "give the task a name, like 'core: tab bar'"
 session="${session:-$(current_session)}"
 [ -n "$session" ] || die "name a session with -s, or run this inside one"
 session_exists "$session" || die "no running session named $session"
 session_id="$(id_of_name "$session")"
+# Zellij writes a new session's metadata a moment after it starts; without the id the child's
+# record would land outside every session's folder.
+[ -n "$session_id" ] || die "cannot find the id of session $session yet: try again in a second"
 [ -d "$folder" ] || die "no folder $folder"
 folder="$(realpath "$folder")"
 [ -z "$message" ] || [ -r "$message" ] || die "cannot read $message"
@@ -172,7 +222,8 @@ if [ -n "$parent" ]; then
     > "$dir/.$pane.json"
   mv "$dir/.$pane.json" "$dir/$pane.json"
   record_launch
-  echo "task: $topic runs as a hidden floating pane in tab $tab, child of pane $parent ($folder)"
+  echo "task: $topic runs as a hidden floating pane $pane in tab $tab, child of pane $parent ($folder)"
+  echo "task: once you have acted on its last report and nothing waits on it, close it: task.sh -k $pane (zj-task --close $pane)"
   exit 0
 fi
 
