@@ -13,6 +13,11 @@
 //!   blocks of 10% (green, then amber, then red), the share used and when it resets. Read every
 //!   20 seconds from a file a Claude Code statusline script writes (Claude Code gives the
 //!   limits to statusline scripts on subscription plans); the section is left out without it.
+//! - under it, the machine: cpu (the one-minute load against the CPUs), ram (MemAvailable
+//!   counts as free), swap and the root disk, as the same ten blocks, with the figures; and,
+//!   by the title, "slow N%" while every task keeps waiting on memory or the disk (PSI
+//!   `full avg10` of memory and IO, amber from 5%, red from 20%). Read every 10 seconds from
+//!   /proc and df, only by the sidebar in view: one per session, not one per tab.
 //!
 //! Where the rows come from (Zellij 0.46):
 //! - the current session: every pane whose program reports its state through OSC 7501
@@ -27,17 +32,21 @@
 //!   usage_file  "/path/limits.json" the usage file (default ~/.claude/cache/rate-limits.json)
 //!   usage_title "claude"            title of the usage section
 //!   day_names   "Sun Mon … Sat"     weekday names for a reset more than a day away
+//!   system_title "system"           title of the machine's section
+//!   slow_label   "slow"             word by that title while the machine stalls
 
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agents_core::{
-    age, age_columns, filled_blocks, group_by_session, layout_child, parse_usage, parse_utc_offset,
-    reset_label, sort, tab_name_from_title, text_width, truncate, Agent, State, Usage, SPINNER,
+    age, age_columns, filled_blocks, group_by_session, layout_child, parse_system, parse_usage,
+    parse_utc_offset, reset_label, sort, system_meters, tab_name_from_title, text_width, truncate,
+    Agent, State, System, Usage, SPINNER, SYSTEM_SCRIPT,
 };
 use zellij_tile::prelude::*;
 
-/// Seconds between redraws while an agent works (spinner) and while none does (ages).
+/// Seconds between redraws while an agent works (spinner), and while none does in a sidebar out
+/// of view (ages); the sidebar in view redraws every SYSTEM_SECS.
 const SPIN_SECS: f64 = 0.15;
 const IDLE_SECS: f64 = 20.0;
 
@@ -59,9 +68,72 @@ const UNUSED: (u8, u8, u8) = (69, 71, 90);
 const RESET_TIME: (u8, u8, u8) = (186, 194, 222);
 /// Seconds between reads of the usage file.
 const USAGE_SECS: u64 = 20;
+/// Seconds between reads of the machine's load, and the idle redraw of the sidebar in view.
+const SYSTEM_SECS: u64 = 10;
+/// The stall (PSI `full avg10`, percent) from which "slow" shows, in amber, then red.
+const STALL_WARN: f64 = 5.0;
+const STALL_ALARM: f64 = 20.0;
+/// Width of a bar's label (`5h`, `disk`), so every bar starts in the same column.
+const LABEL_COLS: usize = 4;
+/// How early a timer may fire and still find a read due.
+const READ_SLACK_MS: u64 = 500;
 /// The line between the sidebar and the terminals, like herdr's.
 const EDGE: &str = "│";
 const EDGE_COLOUR: (u8, u8, u8) = (69, 71, 90);
+
+/// A section's title, dim, with an optional warning right-aligned on the same line.
+fn section_title(
+    title: &str,
+    warning: Option<(String, (u8, u8, u8))>,
+    width: usize,
+) -> (String, usize) {
+    let used = 1 + text_width(title);
+    let Some((warning, colour)) = warning else {
+        return (format!(" {}{title}{RESET}", fg(DIM)), used);
+    };
+    let pad = width.saturating_sub(used + text_width(&warning) + 1).max(1);
+    (
+        format!(
+            " {}{title}{RESET}{}{}{BOLD}{warning}{RESET}",
+            fg(DIM),
+            " ".repeat(pad),
+            fg(colour)
+        ),
+        (used + pad + text_width(&warning)).min(width),
+    )
+}
+
+/// One bar: the label, ten blocks of 10% (green, then amber, then red; unused grey), the
+/// share and the figures after it.
+fn bar_line(label: &str, used: f64, share: &str, detail: &str, width: usize) -> (String, usize) {
+    let filled = filled_blocks(used);
+    let blocks: String = (1..=10)
+        .map(|i| {
+            let colour = match i {
+                _ if i > filled => UNUSED,
+                1..=5 => GREEN,
+                6..=8 => AMBER,
+                _ => RED,
+            };
+            format!("{}▮", fg(colour))
+        })
+        .collect();
+    let share_colour = match used {
+        u if u >= 80.0 => RED,
+        u if u >= 50.0 => AMBER,
+        _ => TAB,
+    };
+    let used_cols = 1 + LABEL_COLS + 1 + 10 + 1 + text_width(share).max(4) + 2 + text_width(detail);
+    (
+        format!(
+            " {}{label:<LABEL_COLS$}{RESET} {blocks}{RESET} {}{BOLD}{share:>4}{RESET}  {}{detail}{RESET}",
+            fg(DIM),
+            fg(share_colour),
+            fg(RESET_TIME),
+        ),
+        used_cols.min(width),
+    )
+}
 
 fn state_colour(state: State) -> (u8, u8, u8) {
     match state {
@@ -117,6 +189,13 @@ struct Sidebar {
     usage_file: String,
     usage_title: String,
     day_names: [String; 7],
+    /// The machine's load as last read, and when.
+    system: Option<System>,
+    system_read_ms: u64,
+    system_title: String,
+    slow_label: String,
+    /// The position of the tab this sidebar sits in, once Zellij has said.
+    my_tab: Option<usize>,
 }
 
 /// What a click on a line of the sidebar does.
@@ -142,6 +221,14 @@ impl ZellijPlugin for Sidebar {
             .get("usage_title")
             .cloned()
             .unwrap_or_else(|| "claude".to_owned());
+        self.system_title = configuration
+            .get("system_title")
+            .cloned()
+            .unwrap_or_else(|| "system".to_owned());
+        self.slow_label = configuration
+            .get("slow_label")
+            .cloned()
+            .unwrap_or_else(|| "slow".to_owned());
         let days = configuration
             .get("day_names")
             .map(|d| d.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
@@ -173,6 +260,7 @@ impl ZellijPlugin for Sidebar {
             Event::PermissionRequestResult(status) => {
                 self.permitted = status == PermissionStatus::Granted;
                 self.read_usage();
+                self.read_system();
                 if self.permitted {
                     // Not selectable once permitted: a click on a pane that can take the focus
                     // only focuses it, so every other click on a row would be lost. Selectable
@@ -191,6 +279,9 @@ impl ZellijPlugin for Sidebar {
             }
             Event::TabUpdate(tabs) => {
                 self.tabs = tabs;
+                // Coming into view: fresh figures now, not at the next tick.
+                self.read_usage();
+                self.read_system();
                 self.refresh()
             }
             Event::PaneUpdate(panes) => {
@@ -202,6 +293,11 @@ impl ZellijPlugin for Sidebar {
                     .values()
                     .flatten()
                     .any(|p| p.is_plugin && p.id == me && p.is_focused);
+                self.my_tab = panes
+                    .panes
+                    .iter()
+                    .find(|(_, panes)| panes.iter().any(|p| p.is_plugin && p.id == me))
+                    .map(|(position, _)| *position);
                 let focus_changed = focused != self.focused;
                 self.focused = focused;
                 self.panes = panes;
@@ -215,6 +311,7 @@ impl ZellijPlugin for Sidebar {
                 self.timer_armed = false;
                 self.frame = (self.frame + 1) % SPINNER.len();
                 self.read_usage();
+                self.read_system();
                 self.arm_timer();
                 true
             }
@@ -226,6 +323,12 @@ impl ZellijPlugin for Sidebar {
                 let usage = parse_usage(json);
                 let changed = usage != self.usage;
                 self.usage = usage;
+                changed
+            }
+            Event::RunCommandResult(_, stdout, _, context) if context.contains_key("system") => {
+                let system = parse_system(&String::from_utf8_lossy(&stdout));
+                let changed = system != self.system;
+                self.system = system;
                 changed
             }
             Event::Key(key) => self.on_key(key),
@@ -415,8 +518,9 @@ impl ZellijPlugin for Sidebar {
                 index += 1;
             }
         }
-        // Claude's usage at the bottom, always in view: the agents above give way to it.
-        let usage = self.usage_lines(width);
+        // Claude's usage and the machine at the bottom, always in view: the agents above give
+        // way to them.
+        let usage = self.bottom_lines(width);
         if !usage.is_empty() && rows > usage.len() {
             let room = rows - usage.len();
             lines.truncate(room);
@@ -447,14 +551,33 @@ impl ZellijPlugin for Sidebar {
 }
 
 impl Sidebar {
+    /// Whether this sidebar is in view: its tab is the one shown (to any client), or Zellij
+    /// has not said yet. Only that sidebar reads files: one reader per session, not per tab.
+    fn visible(&self) -> bool {
+        let Some(position) = self.my_tab else {
+            return true;
+        };
+        self.tabs
+            .iter()
+            .find(|t| t.position == position)
+            .is_none_or(|t| t.active || !t.other_focused_clients.is_empty())
+    }
+
+    /// Whether a read last made at `read_ms` is due again after `secs` seconds; a timer firing
+    /// a little early still counts.
+    fn due(&self, read_ms: u64, secs: u64) -> bool {
+        self.permitted
+            && self.visible()
+            && now_ms().saturating_sub(read_ms) + READ_SLACK_MS >= secs * 1000
+    }
+
     /// Reads the usage file again, at most every USAGE_SECS seconds, with the machine's UTC
     /// offset first so reset times are local. The answer comes as a RunCommandResult.
     fn read_usage(&mut self) {
-        let now = now_ms();
-        if !self.permitted || now.saturating_sub(self.usage_read_ms) < USAGE_SECS * 1000 {
+        if !self.due(self.usage_read_ms, USAGE_SECS) {
             return;
         }
-        self.usage_read_ms = now;
+        self.usage_read_ms = now_ms();
         let script = r#"date +%z; cat "${1:-$HOME/.claude/cache/rate-limits.json}""#;
         run_command(
             &["sh", "-c", script, "sh", &self.usage_file],
@@ -462,63 +585,68 @@ impl Sidebar {
         );
     }
 
-    /// The usage section: a rule, the title, a blank line, one line per limit, a blank line.
-    fn usage_lines(&self, width: usize) -> Vec<(String, usize)> {
-        let Some(usage) = self.usage else {
-            return vec![];
-        };
-        let now = (now_ms() / 1000) as i64;
-        let mut lines = vec![
-            (
-                format!("{}{}{RESET}", fg(EDGE_COLOUR), "─".repeat(width)),
-                width,
-            ),
-            (
-                format!(" {}{}{RESET}", fg(DIM), self.usage_title),
-                1 + text_width(&self.usage_title),
-            ),
-            (String::new(), 0),
-        ];
-        for (label, limit) in [("5h", usage.five_hour), ("7d", usage.seven_day)] {
-            let Some(limit) = limit else { continue };
-            // A window that has already reset says nothing about now.
-            let current = limit.resets_at > now;
-            let used = if current { limit.used } else { 0.0 };
-            let filled = filled_blocks(used);
-            let blocks: String = (1..=10)
-                .map(|i| {
-                    let colour = match i {
-                        _ if i > filled => UNUSED,
-                        1..=5 => GREEN,
-                        6..=8 => AMBER,
-                        _ => RED,
-                    };
-                    format!("{}▮", fg(colour))
-                })
-                .collect();
-            let share = if current {
-                format!("{:.0}%", used)
-            } else {
-                "--%".to_owned()
-            };
-            let share_colour = match used {
-                u if u >= 80.0 => RED,
-                u if u >= 50.0 => AMBER,
-                _ => TAB,
-            };
-            let reset = reset_label(limit.resets_at, now, self.utc_offset, &self.day_names);
-            let used_cols = 4 + 10 + 1 + 4 + 2 + text_width(&reset);
-            lines.push((
-                format!(
-                    " {}{label}{RESET} {blocks}{RESET} {}{BOLD}{share:>4}{RESET}  {}{reset}{RESET}",
-                    fg(DIM),
-                    fg(share_colour),
-                    fg(RESET_TIME),
-                ),
-                used_cols.min(width),
-            ));
+    /// Reads the machine's load again, at most every SYSTEM_SECS seconds. The answer comes as
+    /// a RunCommandResult.
+    fn read_system(&mut self) {
+        if !self.due(self.system_read_ms, SYSTEM_SECS) {
+            return;
         }
-        lines.push((String::new(), 0));
+        self.system_read_ms = now_ms();
+        run_command(
+            &["sh", "-c", SYSTEM_SCRIPT],
+            BTreeMap::from([("system".to_owned(), String::new())]),
+        );
+    }
+
+    /// The bottom of the sidebar: a rule, then Claude's usage and the machine, each a title,
+    /// a blank line, its bars and a blank line. Empty while neither has been read.
+    fn bottom_lines(&self, width: usize) -> Vec<(String, usize)> {
+        let mut lines = vec![];
+        if let Some(usage) = self.usage {
+            lines.push(section_title(&self.usage_title, None, width));
+            lines.push((String::new(), 0));
+            let now = (now_ms() / 1000) as i64;
+            for (label, limit) in [("5h", usage.five_hour), ("7d", usage.seven_day)] {
+                let Some(limit) = limit else { continue };
+                // A window that has already reset says nothing about now.
+                let current = limit.resets_at > now;
+                let used = if current { limit.used } else { 0.0 };
+                let share = if current {
+                    format!("{used:.0}%")
+                } else {
+                    "--%".to_owned()
+                };
+                let reset = reset_label(limit.resets_at, now, self.utc_offset, &self.day_names);
+                lines.push(bar_line(label, used, &share, &reset, width));
+            }
+            lines.push((String::new(), 0));
+        }
+        if let Some(system) = self.system {
+            let slow = system
+                .stall
+                .filter(|&stall| stall >= STALL_WARN)
+                .map(|stall| {
+                    let colour = if stall >= STALL_ALARM { RED } else { AMBER };
+                    (format!("{} {stall:.0}%", self.slow_label), colour)
+                });
+            lines.push(section_title(&self.system_title, slow, width));
+            lines.push((String::new(), 0));
+            for meter in system_meters(&system) {
+                let share = format!("{:.0}%", meter.share.min(999.0));
+                lines.push(bar_line(
+                    meter.label,
+                    meter.share,
+                    &share,
+                    &meter.detail,
+                    width,
+                ));
+            }
+            lines.push((String::new(), 0));
+        }
+        if !lines.is_empty() {
+            let rule = format!("{}{}{RESET}", fg(EDGE_COLOUR), "─".repeat(width));
+            lines.insert(0, (rule, width));
+        }
         lines
     }
 
@@ -623,7 +751,14 @@ impl Sidebar {
             return;
         }
         let working = self.rows.iter().any(|a| a.state == State::Working);
-        set_timeout(if working { SPIN_SECS } else { IDLE_SECS });
+        // The sidebar in view ticks with the machine's figures; one out of view only ages.
+        set_timeout(if working {
+            SPIN_SECS
+        } else if self.visible() {
+            SYSTEM_SECS as f64
+        } else {
+            IDLE_SECS
+        });
         self.timer_armed = true;
     }
 

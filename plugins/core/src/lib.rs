@@ -2,6 +2,8 @@
 //! the rows, how long ago each agent last changed, and how a row is laid out in a given width.
 //! Kept apart from the plugin so it can be tested on the host with `cargo test -p agents-core`.
 
+use std::collections::BTreeMap;
+
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// What an agent needs from you. The order of the variants is the order of the rows:
@@ -552,6 +554,131 @@ pub fn reset_label(resets_at: i64, now: i64, utc_offset: i64, days: &[String; 7]
     format!("{} {time}", days[weekday])
 }
 
+/// Prints what [`parse_system`] reads, from /proc and df only: cheap enough to run every few
+/// seconds on a busy machine. A file the kernel lacks (no PSI under WSL) only drops its line.
+pub const SYSTEM_SCRIPT: &str =
+    "nproc; cat /proc/loadavg /proc/meminfo /proc/pressure/memory /proc/pressure/io; df -Pk /";
+
+/// How loaded the machine is, as [`SYSTEM_SCRIPT`] prints it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct System {
+    /// The one-minute load average and the CPUs online.
+    pub load: Option<(f64, u32)>,
+    /// Memory in use (MemTotal minus MemAvailable, so the page cache counts as free) and
+    /// MemTotal, in kB.
+    pub ram: Option<(u64, u64)>,
+    /// Swap in use and its size, in kB; none without swap.
+    pub swap: Option<(u64, u64)>,
+    /// The root filesystem: kB used, kB in all, and the share df reports used.
+    pub disk: Option<(u64, u64, f64)>,
+    /// The higher of memory's and IO's PSI `full avg10`: the share of the last ten seconds in
+    /// which every task that wanted to run was waiting on memory (or on the disk). The most
+    /// honest sign that the machine feels slow: it rises when it swaps, not when it is busy.
+    pub stall: Option<f64>,
+}
+
+pub fn parse_system(text: &str) -> Option<System> {
+    let mut system = System::default();
+    let mut cpus = None;
+    let mut load = None;
+    let mut meminfo = BTreeMap::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if let [n] = fields[..] {
+            cpus = cpus.or(n.parse::<u32>().ok().filter(|&n| n > 0));
+        } else if fields.len() == 5 && fields[3].contains('/') {
+            // /proc/loadavg: 1, 5 and 15 minutes, running/all tasks, last pid.
+            load = load.or(fields[0].parse::<f64>().ok());
+        } else if let Some(key) = fields.first().and_then(|k| k.strip_suffix(':')) {
+            if let Some(kb) = fields.get(1).and_then(|v| v.parse::<u64>().ok()) {
+                meminfo.insert(key, kb);
+            }
+        } else if fields.first() == Some(&"full") {
+            let avg10 = fields
+                .iter()
+                .find_map(|f| f.strip_prefix("avg10="))
+                .and_then(|v| v.parse::<f64>().ok());
+            if let Some(avg10) = avg10 {
+                system.stall = Some(system.stall.map_or(avg10, |s: f64| s.max(avg10)));
+            }
+        } else if fields.len() >= 6 && fields[fields.len() - 1] == "/" {
+            // df -Pk: filesystem, size, used, available, capacity, mount point.
+            let n = fields.len();
+            let size = fields[n - 5].parse::<u64>().ok();
+            let used = fields[n - 4].parse::<u64>().ok();
+            let share = fields[n - 2]
+                .strip_suffix('%')
+                .and_then(|v| v.parse::<f64>().ok());
+            if let (Some(size), Some(used), Some(share)) = (size, used, share) {
+                system.disk = Some((used, size, share));
+            }
+        }
+    }
+    system.load = load.zip(cpus);
+    if let (Some(&total), Some(&available)) = (meminfo.get("MemTotal"), meminfo.get("MemAvailable"))
+    {
+        system.ram = Some((total.saturating_sub(available), total));
+    }
+    if let (Some(&total), Some(&free)) = (meminfo.get("SwapTotal"), meminfo.get("SwapFree")) {
+        if total > 0 {
+            system.swap = Some((total.saturating_sub(free), total));
+        }
+    }
+    (system != System::default()).then_some(system)
+}
+
+/// One bar of the machine's section: its label, the share it fills (load can pass 100%), and
+/// the figures behind it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Meter {
+    pub label: &'static str,
+    pub share: f64,
+    pub detail: String,
+}
+
+/// The bars to draw for the machine, in a fixed order: cpu (load against the CPUs), ram, swap
+/// and disk; a figure the machine did not give is left out.
+pub fn system_meters(system: &System) -> Vec<Meter> {
+    let mut meters = vec![];
+    if let Some((load, cpus)) = system.load {
+        meters.push(Meter {
+            label: "cpu",
+            share: load / f64::from(cpus) * 100.0,
+            detail: format!("{}/{cpus}", short_number(load)),
+        });
+    }
+    for (label, figures) in [("ram", system.ram), ("swap", system.swap)] {
+        if let Some((used, total)) = figures {
+            meters.push(Meter {
+                label,
+                share: used as f64 / total as f64 * 100.0,
+                detail: format!("{}/{}G", gib(used), gib(total)),
+            });
+        }
+    }
+    if let Some((used, size, share)) = system.disk {
+        meters.push(Meter {
+            label: "disk",
+            share,
+            detail: format!("{}/{}G", gib(used), gib(size)),
+        });
+    }
+    meters
+}
+
+/// kB as GiB, short: one decimal under ten, none above.
+fn gib(kb: u64) -> String {
+    short_number(kb as f64 / 1_048_576.0)
+}
+
+fn short_number(n: f64) -> String {
+    if n < 9.95 {
+        format!("{n:.1}")
+    } else {
+        format!("{n:.0}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -941,6 +1068,79 @@ mod tests {
         assert_eq!(filled_blocks(65.0), 7);
         assert_eq!(filled_blocks(100.0), 10);
         assert_eq!(filled_blocks(130.0), 10);
+    }
+
+    /// SYSTEM_SCRIPT's output on server (meminfo cut short), while it swapped.
+    const SERVER: &str = "8
+36.12 20.05 9.40 41/1406 235209
+MemTotal:       16376112 kB
+MemFree:          212044 kB
+MemAvailable:    4579328 kB
+Buffers:            2048 kB
+SwapCached:       402012 kB
+SwapTotal:       8187900 kB
+SwapFree:        3255460 kB
+some avg10=61.20 avg60=40.11 avg300=12.03 total=11971211438
+full avg10=45.02 avg60=30.50 avg300=9.80 total=10164458268
+some avg10=20.00 avg60=10.00 avg300=1.52 total=57181587492
+full avg10=12.50 avg60=4.00 avg300=0.80 total=101644
+Filesystem     1024-blocks      Used Available Capacity Mounted on
+/dev/vda2        527319480 324565460 175894244      65% /
+";
+
+    #[test]
+    fn the_machine_is_read_from_proc_and_df() {
+        let system = parse_system(SERVER).unwrap();
+        assert_eq!(system.load, Some((36.12, 8)));
+        assert_eq!(system.ram, Some((16376112 - 4579328, 16376112)));
+        assert_eq!(system.swap, Some((8187900 - 3255460, 8187900)));
+        assert_eq!(system.disk, Some((324565460, 527319480, 65.0)));
+        // The worse of memory's and IO's "full", never a "some" line.
+        assert_eq!(system.stall, Some(45.02));
+    }
+
+    #[test]
+    fn a_missing_file_only_drops_its_figure() {
+        // WSL: no PSI; a machine with no swap; nproc missing.
+        let text = "0.50 0.40 0.30 1/200 999
+MemTotal: 8000000 kB
+MemAvailable: 6000000 kB
+SwapTotal: 0 kB
+SwapFree: 0 kB
+Filesystem 1024-blocks Used Available Capacity Mounted on
+/dev/sdc 1000000 250000 750000 25% /
+";
+        let system = parse_system(text).unwrap();
+        assert_eq!(system.load, None);
+        assert_eq!(system.ram, Some((2000000, 8000000)));
+        assert_eq!(system.swap, None);
+        assert_eq!(system.stall, None);
+        assert_eq!(system.disk, Some((250000, 1000000, 25.0)));
+        assert_eq!(parse_system(""), None);
+        assert_eq!(parse_system("cat: /proc/nothing: No such file\n"), None);
+    }
+
+    #[test]
+    fn meters_show_load_against_the_cpus_and_sizes_in_gib() {
+        let meters = system_meters(&parse_system(SERVER).unwrap());
+        let shown: Vec<(&str, String, String)> = meters
+            .iter()
+            .map(|m| (m.label, format!("{:.0}", m.share), m.detail.clone()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("cpu", "451".into(), "36/8".into()),
+                ("ram", "72".into(), "11/16G".into()),
+                ("swap", "60".into(), "4.7/7.8G".into()),
+                ("disk", "65".into(), "310/503G".into()),
+            ]
+        );
+        let calm = System {
+            load: Some((2.6, 8)),
+            ..System::default()
+        };
+        assert_eq!(system_meters(&calm)[0].detail, "2.6/8");
     }
 
     #[test]
