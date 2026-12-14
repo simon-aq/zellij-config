@@ -37,6 +37,15 @@ instances() {
 sessions=("$@")
 [ ${#sessions[@]} -gt 0 ] || mapfile -t sessions < <("$zellij" list-sessions --short --no-formatting 2>/dev/null)
 for session in "${sessions[@]}"; do
+  # Zellij cannot reload a plugin in a session nobody is attached to ("No connected clients,
+  # cannot reload plugin"), and the attempt leaves its panes on "Loading" for good (seen
+  # 2026-12-14). Such a session gets the new build when it is next started. A client's line
+  # starts with its id and pane; the command after them may run over several lines.
+  if ! "$zellij" -s "$session" action list-clients 2> /dev/null |
+    awk '$1 ~ /^[0-9]+$/ && $2 ~ /^(terminal|plugin)_[0-9]+$/ { found = 1 } END { exit !found }'; then
+    echo "skipped $session: nobody is attached to it"
+    continue
+  fi
   while IFS=$'\t' read -r url conf; do
     [ -n "$url" ] || continue
     if [ -n "$conf" ]; then
