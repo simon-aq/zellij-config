@@ -397,12 +397,17 @@ impl ChildLayout {
 /// The tab name an agent's pane title gives, or none.
 ///
 /// Claude Code titles its pane with the session's name, which reads `project: topic` when
-/// named with `/rename core: claude-usage`, sometimes after a status mark (`✳ `, a spinner).
-/// The tab takes the topic: the project is already the Zellij session. A title without a
-/// topic (`Claude Code`) gives none, and the tab keeps its name.
+/// named with `/rename core: claude-usage` (or `core:claude-usage`, the space is optional),
+/// sometimes after a status mark (`✳ `, a spinner). The tab takes the topic: the project is
+/// already the Zellij session. A title without a topic (`Claude Code`), or whose part before
+/// the colon is not one word (the command line that started Claude), gives none, and the tab
+/// keeps its name.
 pub fn tab_name_from_title(title: &str) -> Option<String> {
     let title = title.trim_start_matches(|c: char| !c.is_alphanumeric());
-    let (_, topic) = title.split_once(": ")?;
+    let (project, topic) = title.split_once(':')?;
+    if project.is_empty() || project.contains(char::is_whitespace) {
+        return None;
+    }
     let topic = topic.trim();
     (!topic.is_empty()).then(|| topic.to_owned())
 }
@@ -1202,6 +1207,24 @@ mod tests {
         );
         assert_eq!(tab_name_from_title("Claude Code"), None);
         assert_eq!(tab_name_from_title("core: "), None);
+        assert_eq!(tab_name_from_title("core:"), None);
+    }
+    #[test]
+    fn the_space_after_the_colon_is_optional() {
+        assert_eq!(
+            tab_name_from_title("acme:analytics").as_deref(),
+            Some("analytics")
+        );
+        assert_eq!(
+            tab_name_from_title("✳ globex:hours").as_deref(),
+            Some("hours")
+        );
+    }
+    #[test]
+    fn a_command_line_with_a_colon_is_not_a_session_name() {
+        // A pane titled with the command that started Claude (zj-task's director).
+        let title = r#"bash -ic systemd-run --user --scope --description=claude:\ ACME:\ director -- claude -n ACME:\ director "$(cat x.md)"; exec bash"#;
+        assert_eq!(tab_name_from_title(title), None);
         assert_eq!(tab_name_from_title(""), None);
     }
     fn days() -> [String; 7] {
