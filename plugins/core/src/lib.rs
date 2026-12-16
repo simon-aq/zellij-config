@@ -591,6 +591,78 @@ pub fn parse_usage(json: &str) -> Option<Usage> {
     (usage.five_hour.is_some() || usage.seven_day.is_some()).then_some(usage)
 }
 
+/// Paid usage credits ("extra usage") this month, as a fetcher saved them from Claude's usage
+/// endpoint, with when it saved them. Amounts in the currency's minor units (cents).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExtraUsage {
+    pub at: i64,
+    pub used: i64,
+    pub limit: i64,
+    pub currency: String,
+    pub decimals: u32,
+}
+
+impl ExtraUsage {
+    /// The share of the monthly limit spent, in percent.
+    pub fn share(&self) -> f64 {
+        self.used as f64 * 100.0 / self.limit as f64
+    }
+
+    /// What was spent against the limit: `€13,72/€20`.
+    pub fn label(&self) -> String {
+        let symbol = currency_symbol(&self.currency);
+        format!(
+            "{}/{}",
+            money(self.used, self.decimals, &symbol),
+            money(self.limit, self.decimals, &symbol)
+        )
+    }
+}
+
+/// Reads the file the extra-usage fetcher writes: `{"at": 1797456909, "extra_usage":
+/// {"is_enabled": true, "monthly_limit": 2000, "used_credits": 1372.0, "currency": "EUR",
+/// "decimal_places": 2, …}}`, `extra_usage` as the endpoint gives it. None while credits are
+/// off or have no limit.
+pub fn parse_extra_usage(json: &str) -> Option<ExtraUsage> {
+    let value: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
+    let extra = &value["extra_usage"];
+    if extra["is_enabled"].as_bool() != Some(true) {
+        return None;
+    }
+    let minor = |key: &str| extra[key].as_f64().map(|v| v.round() as i64);
+    let limit = minor("monthly_limit").filter(|&l| l > 0)?;
+    Some(ExtraUsage {
+        at: value["at"].as_i64().unwrap_or(0),
+        used: minor("used_credits")?.max(0),
+        limit,
+        currency: extra["currency"].as_str().unwrap_or("").to_owned(),
+        decimals: extra["decimal_places"].as_u64().unwrap_or(2).min(4) as u32,
+    })
+}
+
+/// The sign for a currency code: `€` for EUR; the code itself, with a space, for one unknown.
+fn currency_symbol(code: &str) -> String {
+    match code {
+        "EUR" => "€".to_owned(),
+        "USD" => "$".to_owned(),
+        "GBP" => "£".to_owned(),
+        "" => String::new(),
+        other => format!("{other} "),
+    }
+}
+
+/// An amount given in minor units, with a decimal comma, and no decimals when it is whole:
+/// `€13,72`, `€20`.
+fn money(minor: i64, decimals: u32, symbol: &str) -> String {
+    let unit = 10_i64.pow(decimals);
+    let (whole, cents) = (minor / unit, minor % unit);
+    if cents == 0 || decimals == 0 {
+        format!("{symbol}{whole}")
+    } else {
+        format!("{symbol}{whole},{cents:0width$}", width = decimals as usize)
+    }
+}
+
 /// How many of ten blocks a share fills: rounded, and at least one once anything is used.
 pub fn filled_blocks(used: f64) -> usize {
     let blocks = ((used.clamp(0.0, 100.0) + 5.0) / 10.0).floor() as usize;
@@ -1246,6 +1318,31 @@ mod tests {
         assert_eq!(usage.seven_day.unwrap().used, 52.4);
         assert_eq!(parse_usage(r#"{"at":1,"rate_limits":null}"#), None);
         assert_eq!(parse_usage(""), None);
+    }
+
+    #[test]
+    fn extra_usage_is_read_from_the_fetcher_file() {
+        let json = r#"{"at":1797456909,"extra_usage":{"is_enabled":true,"monthly_limit":2000,"used_credits":1372.0,"utilization":68.6,"currency":"EUR","decimal_places":2,"disabled_reason":null}}"#;
+        let extra = parse_extra_usage(json).unwrap();
+        assert_eq!(extra.at, 1797456909);
+        assert_eq!((extra.used, extra.limit), (1372, 2000));
+        assert_eq!(extra.label(), "€13,72/€20");
+        assert!((extra.share() - 68.6).abs() < 1e-9);
+        // Off, without a limit, or no file: nothing to show.
+        let off = json.replace(r#""is_enabled":true"#, r#""is_enabled":false"#);
+        assert_eq!(parse_extra_usage(&off), None);
+        let no_limit = json.replace(r#""monthly_limit":2000"#, r#""monthly_limit":null"#);
+        assert_eq!(parse_extra_usage(&no_limit), None);
+        assert_eq!(parse_extra_usage(""), None);
+    }
+
+    #[test]
+    fn money_keeps_cents_only_when_there_are_some() {
+        assert_eq!(money(1706, 2, "€"), "€17,06");
+        assert_eq!(money(5, 2, "€"), "€0,05");
+        assert_eq!(money(12000, 2, "€"), "€120");
+        assert_eq!(money(42, 0, "¥"), "¥42");
+        assert_eq!(currency_symbol("CHF"), "CHF ");
     }
 
     #[test]

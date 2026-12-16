@@ -65,8 +65,11 @@ From the top: the sessions, then the agents, then Claude's usage limits and the 
   tab's own agent, each by its own name, with the last note it reported on the line below
 - **usage**: Claude's five-hour window and week, as ten blocks of 10% (green, amber, red),
   the share used, and the time left (`2h 05m`) or the day and hour of the reset. Read from
-  a file a Claude Code statusline script writes (default `~/.claude/cache/rate-limits.json`);
-  the section is left out without it
+  a file a Claude Code statusline script writes (default `~/.claude/cache/rate-limits.json`).
+  Under them, `€`: the paid usage credits ("extra usage") spent this month against their
+  limit (`€13,72/€20`), read from a file a fetcher writes from Claude's OAuth usage endpoint
+  (default `~/.claude/cache/extra-usage.json`, as `{"at": <unix s>, "extra_usage": {…}}`),
+  left out once that file is six hours old. The section is left out with neither file
 - **machine**: cpu (one-minute load against the CPUs), ram, swap and the root disk as the
   same blocks, and `slow N%` by the title while every task waits on memory or the disk
   (PSI `full avg10`, amber from 5%, red from 20%)
@@ -84,6 +87,7 @@ Options, set on the plugin in a layout (all optional):
 | `host_label` | (none) | Badge on the first row naming the machine |
 | `usage_file` | `~/.claude/cache/rate-limits.json` | Where the usage limits are read from |
 | `usage_title` | `claude` | Title of the usage section |
+| `extra_file` | `~/.claude/cache/extra-usage.json` | Where the usage credits are read from |
 | `day_names` | `Sun Mon Tue Wed Thu Fri Sat` | Weekday names for a reset more than a day away |
 | `system_title` | `system` | Title of the machine's section |
 | `slow_label` | `slow` | Word by that title while the machine stalls |

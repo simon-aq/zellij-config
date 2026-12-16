@@ -15,7 +15,10 @@
 //!   blocks of 10% (green, then amber, then red), the share used and when it resets: how long
 //!   until then for the five hours (`2h 05m`), the local day and hour for the week. Read every
 //!   20 seconds from a file a Claude Code statusline script writes (Claude Code gives the
-//!   limits to statusline scripts on subscription plans); the section is left out without it.
+//!   limits to statusline scripts on subscription plans). Under them, the paid usage credits
+//!   ("extra usage") spent this month against their limit (`€13,72/€20`), from a file a
+//!   fetcher writes from Claude's usage endpoint, left out while that file is missing or more
+//!   than six hours old. The section is left out with neither.
 //! - under it, the machine: cpu (the one-minute load against the CPUs), ram (MemAvailable
 //!   counts as free), swap and the root disk, as the same ten blocks, with the figures; and,
 //!   by the title, "slow N%" while every task keeps waiting on memory or the disk (PSI
@@ -34,6 +37,7 @@
 //!                                  machine; the first row stays blank when unset
 //!   usage_file  "/path/limits.json" the usage file (default ~/.claude/cache/rate-limits.json)
 //!   usage_title "claude"            title of the usage section
+//!   extra_file  "/path/extra.json"  the credits file (default ~/.claude/cache/extra-usage.json)
 //!   day_names   "Sun Mon … Sat"     weekday names for a reset more than a day away
 //!   system_title "system"           title of the machine's section
 //!   slow_label   "slow"             word by that title while the machine stalls
@@ -43,9 +47,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agents_core::{
     age, age_columns, clean_title, filled_blocks, group_by_session, layout_child,
-    parse_child_records, parse_system, parse_usage, parse_utc_offset, reset_label, sort,
-    status_note, system_meters, tab_name_from_title, text_width, time_left, truncate, Agent,
-    ChildRecord, State, System, Usage, SPINNER, SYSTEM_SCRIPT,
+    parse_child_records, parse_extra_usage, parse_system, parse_usage, parse_utc_offset,
+    reset_label, sort, status_note, system_meters, tab_name_from_title, text_width, time_left,
+    truncate, Agent, ChildRecord, ExtraUsage, State, System, Usage, SPINNER, SYSTEM_SCRIPT,
 };
 use zellij_tile::prelude::*;
 
@@ -72,6 +76,8 @@ const UNUSED: (u8, u8, u8) = (69, 71, 90);
 const RESET_TIME: (u8, u8, u8) = (186, 194, 222);
 /// Seconds between reads of the usage file.
 const USAGE_SECS: u64 = 20;
+/// Age after which the credits file is too old to show: its fetcher has stopped.
+const EXTRA_STALE_SECS: i64 = 6 * 3600;
 /// Seconds between reads of the machine's load, and the idle redraw of the sidebar in view.
 const SYSTEM_SECS: u64 = 10;
 /// The stall (PSI `full avg10`, percent) from which "slow" shows, in amber, then red.
@@ -192,6 +198,9 @@ struct Sidebar {
     usage_read_ms: u64,
     usage_file: String,
     usage_title: String,
+    /// The paid usage credits as last read.
+    extra: Option<ExtraUsage>,
+    extra_file: String,
     day_names: [String; 7],
     /// The machine's load as last read, and when.
     system: Option<System>,
@@ -224,6 +233,7 @@ impl ZellijPlugin for Sidebar {
             .cloned()
             .unwrap_or_else(|| "now".to_owned());
         self.usage_file = configuration.get("usage_file").cloned().unwrap_or_default();
+        self.extra_file = configuration.get("extra_file").cloned().unwrap_or_default();
         self.usage_title = configuration
             .get("usage_title")
             .cloned()
@@ -330,6 +340,12 @@ impl ZellijPlugin for Sidebar {
                 let usage = parse_usage(json);
                 let changed = usage != self.usage;
                 self.usage = usage;
+                changed
+            }
+            Event::RunCommandResult(_, stdout, _, context) if context.contains_key("extra") => {
+                let extra = parse_extra_usage(&String::from_utf8_lossy(&stdout));
+                let changed = extra != self.extra;
+                self.extra = extra;
                 changed
             }
             Event::RunCommandResult(_, stdout, _, context) if context.contains_key("children") => {
@@ -609,7 +625,8 @@ impl Sidebar {
     }
 
     /// Reads the usage file again, at most every USAGE_SECS seconds, with the machine's UTC
-    /// offset first so reset times are local. The answer comes as a RunCommandResult.
+    /// offset first so reset times are local, and the credits file. The answers come as
+    /// RunCommandResults.
     fn read_usage(&mut self) {
         if !self.due(self.usage_read_ms, USAGE_SECS) {
             return;
@@ -619,6 +636,16 @@ impl Sidebar {
         run_command(
             &["sh", "-c", script, "sh", &self.usage_file],
             BTreeMap::from([("usage".to_owned(), String::new())]),
+        );
+        run_command(
+            &[
+                "sh",
+                "-c",
+                r#"cat "${1:-$HOME/.claude/cache/extra-usage.json}" 2>/dev/null"#,
+                "sh",
+                &self.extra_file,
+            ],
+            BTreeMap::from([("extra".to_owned(), String::new())]),
         );
     }
 
@@ -647,9 +674,14 @@ impl Sidebar {
     /// right above its bars and a blank line after them. Empty while neither has been read.
     fn bottom_lines(&self, width: usize) -> Vec<(String, usize)> {
         let mut lines = vec![];
-        if let Some(usage) = self.usage {
+        let now = (now_ms() / 1000) as i64;
+        let extra = self
+            .extra
+            .as_ref()
+            .filter(|extra| now - extra.at < EXTRA_STALE_SECS);
+        if self.usage.is_some() || extra.is_some() {
             lines.push(section_title(&self.usage_title, None, width));
-            let now = (now_ms() / 1000) as i64;
+            let usage = self.usage.unwrap_or_default();
             for (label, limit) in [("5h", usage.five_hour), ("7d", usage.seven_day)] {
                 let Some(limit) = limit else { continue };
                 // A window that has already reset says nothing about now.
@@ -668,6 +700,10 @@ impl Sidebar {
                     reset_label(limit.resets_at, now, self.utc_offset, &self.day_names)
                 };
                 lines.push(bar_line(label, used, &share, &reset, width));
+            }
+            if let Some(extra) = extra {
+                let share = format!("{:.0}%", extra.share().min(999.0));
+                lines.push(bar_line("€", extra.share(), &share, &extra.label(), width));
             }
             lines.push((String::new(), 0));
         }
