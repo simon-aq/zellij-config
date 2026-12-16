@@ -640,6 +640,47 @@ pub fn parse_extra_usage(json: &str) -> Option<ExtraUsage> {
     })
 }
 
+/// The pay-as-you-go balance of an OpenRouter account, as a fetcher saved it from OpenRouter's
+/// credits endpoint, with when it saved it. Amounts in US cents.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenRouterCredits {
+    pub at: i64,
+    pub total: i64,
+    pub used: i64,
+}
+
+impl OpenRouterCredits {
+    /// What is left to spend, in cents (never below zero).
+    pub fn left(&self) -> i64 {
+        (self.total - self.used).max(0)
+    }
+
+    /// The share of the bought credits already spent, in percent.
+    pub fn share(&self) -> f64 {
+        self.used as f64 * 100.0 / self.total as f64
+    }
+
+    /// What is left: `$9,78`.
+    pub fn label(&self) -> String {
+        money(self.left(), 2, "$")
+    }
+}
+
+/// Reads the file the fetcher writes: `{"at": 1797456909, "openrouter": {"total_credits": 40,
+/// "total_usage": 30.22}}`, the two amounts in dollars as the endpoint gives them. None without
+/// credits bought.
+pub fn parse_openrouter(json: &str) -> Option<OpenRouterCredits> {
+    let value: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
+    let credits = &value["openrouter"];
+    let cents = |key: &str| credits[key].as_f64().map(|v| (v * 100.0).round() as i64);
+    let total = cents("total_credits").filter(|&t| t > 0)?;
+    Some(OpenRouterCredits {
+        at: value["at"].as_i64().unwrap_or(0),
+        total,
+        used: cents("total_usage")?.max(0),
+    })
+}
+
 /// The sign for a currency code: `€` for EUR; the code itself, with a space, for one unknown.
 fn currency_symbol(code: &str) -> String {
     match code {
@@ -1334,6 +1375,21 @@ mod tests {
         let no_limit = json.replace(r#""monthly_limit":2000"#, r#""monthly_limit":null"#);
         assert_eq!(parse_extra_usage(&no_limit), None);
         assert_eq!(parse_extra_usage(""), None);
+    }
+
+    #[test]
+    fn openrouter_credits_show_what_is_left() {
+        let json =
+            r#"{"at":1797456909,"openrouter":{"total_credits":40,"total_usage":30.22035433}}"#;
+        let credits = parse_openrouter(json).unwrap();
+        assert_eq!((credits.total, credits.used), (4000, 3022));
+        assert_eq!(credits.label(), "$9,78");
+        assert!((credits.share() - 75.55).abs() < 1e-9);
+        // Overspent reads as nothing left; no credits bought or no file: nothing to show.
+        let over = json.replace("30.22035433", "41");
+        assert_eq!(parse_openrouter(&over).unwrap().label(), "$0");
+        assert_eq!(parse_openrouter(&json.replace("40,", "0,")), None);
+        assert_eq!(parse_openrouter(""), None);
     }
 
     #[test]

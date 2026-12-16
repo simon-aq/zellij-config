@@ -47,9 +47,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agents_core::{
     age, age_columns, clean_title, filled_blocks, group_by_session, layout_child,
-    parse_child_records, parse_extra_usage, parse_system, parse_usage, parse_utc_offset,
-    reset_label, sort, status_note, system_meters, tab_name_from_title, text_width, time_left,
-    truncate, Agent, ChildRecord, ExtraUsage, State, System, Usage, SPINNER, SYSTEM_SCRIPT,
+    parse_child_records, parse_extra_usage, parse_openrouter, parse_system, parse_usage,
+    parse_utc_offset, reset_label, sort, status_note, system_meters, tab_name_from_title,
+    text_width, time_left, truncate, Agent, ChildRecord, ExtraUsage, OpenRouterCredits, State,
+    System, Usage, SPINNER, SYSTEM_SCRIPT,
 };
 use zellij_tile::prelude::*;
 
@@ -201,6 +202,9 @@ struct Sidebar {
     /// The paid usage credits as last read.
     extra: Option<ExtraUsage>,
     extra_file: String,
+    /// The OpenRouter balance as last read.
+    openrouter: Option<OpenRouterCredits>,
+    openrouter_file: String,
     day_names: [String; 7],
     /// The machine's load as last read, and when.
     system: Option<System>,
@@ -234,6 +238,10 @@ impl ZellijPlugin for Sidebar {
             .unwrap_or_else(|| "now".to_owned());
         self.usage_file = configuration.get("usage_file").cloned().unwrap_or_default();
         self.extra_file = configuration.get("extra_file").cloned().unwrap_or_default();
+        self.openrouter_file = configuration
+            .get("openrouter_file")
+            .cloned()
+            .unwrap_or_default();
         self.usage_title = configuration
             .get("usage_title")
             .cloned()
@@ -346,6 +354,14 @@ impl ZellijPlugin for Sidebar {
                 let extra = parse_extra_usage(&String::from_utf8_lossy(&stdout));
                 let changed = extra != self.extra;
                 self.extra = extra;
+                changed
+            }
+            Event::RunCommandResult(_, stdout, _, context)
+                if context.contains_key("openrouter") =>
+            {
+                let credits = parse_openrouter(&String::from_utf8_lossy(&stdout));
+                let changed = credits != self.openrouter;
+                self.openrouter = credits;
                 changed
             }
             Event::RunCommandResult(_, stdout, _, context) if context.contains_key("children") => {
@@ -647,6 +663,16 @@ impl Sidebar {
             ],
             BTreeMap::from([("extra".to_owned(), String::new())]),
         );
+        run_command(
+            &[
+                "sh",
+                "-c",
+                r#"cat "${1:-$HOME/.claude/cache/openrouter-credits.json}" 2>/dev/null"#,
+                "sh",
+                &self.openrouter_file,
+            ],
+            BTreeMap::from([("openrouter".to_owned(), String::new())]),
+        );
     }
 
     /// Reads the machine's load, and zj-task's records of child tasks, again, at most every
@@ -705,6 +731,22 @@ impl Sidebar {
                 let share = format!("{:.0}%", extra.share().min(999.0));
                 lines.push(bar_line("€", extra.share(), &share, &extra.label(), width));
             }
+            lines.push((String::new(), 0));
+        }
+        let openrouter = self
+            .openrouter
+            .as_ref()
+            .filter(|credits| now - credits.at < EXTRA_STALE_SECS);
+        if let Some(credits) = openrouter {
+            lines.push(section_title("openrouter", None, width));
+            let share = format!("{:.0}%", credits.share().min(999.0));
+            lines.push(bar_line(
+                "$",
+                credits.share(),
+                &share,
+                &credits.label(),
+                width,
+            ));
             lines.push((String::new(), 0));
         }
         if let Some(system) = self.system {
