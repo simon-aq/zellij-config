@@ -146,8 +146,11 @@ fn bar_line(label: &str, used: f64, share: &str, detail: &str, width: usize) -> 
     )
 }
 
-/// One plain line for a figure that only counts one way, no bar: what is left on the left edge
-/// and what was spent pushed to the right edge, so the line fills the sidebar's width.
+/// The column where a bar line's detail text starts (`4h 55m`, `07:00`): label, bar, share.
+const DETAIL_COL: usize = 1 + LABEL_COLS + 1 + 10 + 1 + 4 + 2;
+
+/// One plain line for a figure that only counts one way, no bar: what is left, then what was
+/// spent in the detail column of the bars above, so both read down the same edge.
 fn counter_line(left: Option<(&str, (u8, u8, u8))>, spent: &str, width: usize) -> (String, usize) {
     let (left_text, left_cols) = match left {
         Some((value, colour)) => (
@@ -156,11 +159,14 @@ fn counter_line(left: Option<(&str, (u8, u8, u8))>, spent: &str, width: usize) -
         ),
         None => (String::new(), 0),
     };
-    let right_cols = text_width(spent);
-    let gap = width.saturating_sub(left_cols + right_cols + 1).max(2);
+    let gap = DETAIL_COL.saturating_sub(left_cols).max(2);
     (
-        format!("{left_text}{}{}{spent}{RESET}", " ".repeat(gap), fg(DIM),),
-        (left_cols + gap + right_cols).min(width),
+        format!(
+            "{left_text}{}{}{spent}{RESET}",
+            " ".repeat(gap),
+            fg(RESET_TIME),
+        ),
+        (left_cols + gap + text_width(spent)).min(width),
     )
 }
 

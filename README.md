@@ -68,14 +68,14 @@ From the top: the sessions, then the agents, then Claude's usage limits and the 
   a file a Claude Code statusline script writes (default `~/.claude/cache/rate-limits.json`).
   Under them, two plain counters on one line (no bars: they only count one way) for the paid usage credits
   ("extra usage"): `left`, what is left of the credits bought (`€16,27`, amber under €20, red
-  under €10), and the month's spend, bare, at the right edge (`€44,21`). Claude's usage endpoint gives
+  under €10), and the month's spend, bare, in the column of the bars' times (`€44,21`). Claude's usage endpoint gives
   only the spend, so the fetcher counts `left` down from a figure set by hand
   (`extra-usage.sh --set-remaining 16.27`, again after buying more). Read from
   `~/.claude/cache/extra-usage.json` (`{"at": <unix s>, "extra_usage": {…}, "remaining":
   <minor units>}`), left out once that file is six hours old. The section is left out with
   neither file
 - **openrouter**: the same two counters for the pay-as-you-go balance (`left $9,78`, red under
-  $5; `$41,22` at the right edge), read from `~/.claude/cache/openrouter-credits.json` (`{"at": <unix s>,
+  $5; `$41,22` in that column), read from `~/.claude/cache/openrouter-credits.json` (`{"at": <unix s>,
   "openrouter": {"total_credits": 50, "total_usage": 41.22}}`, as OpenRouter's credits endpoint
   gives it); same six-hour staleness
 - **machine**: cpu (one-minute load against the CPUs), ram, swap and the root disk as the
