@@ -66,13 +66,18 @@ From the top: the sessions, then the agents, then Claude's usage limits and the 
 - **usage**: Claude's five-hour window and week, as ten blocks of 10% (green, amber, red),
   the share used, and the time left (`2h 05m`) or the day and hour of the reset. Read from
   a file a Claude Code statusline script writes (default `~/.claude/cache/rate-limits.json`).
-  Under them, `€`: the paid usage credits ("extra usage") spent this month against their
-  limit (`€13,72/€20`), read from a file a fetcher writes from Claude's OAuth usage endpoint
-  (default `~/.claude/cache/extra-usage.json`, as `{"at": <unix s>, "extra_usage": {…}}`),
-  left out once that file is six hours old. The section is left out with neither file
-- **openrouter**: the pay-as-you-go balance left (`$9,78`) with the share already spent, read
-  from `~/.claude/cache/openrouter-credits.json` (`{"at": <unix s>, "openrouter": {"total_credits":
-  40, "total_usage": 30.22}}`, as OpenRouter's credits endpoint gives it); same six-hour staleness
+  Under them, two plain counters (no bars: they only count one way) for the paid usage credits
+  ("extra usage"): `left`, what is left of the credits bought (`€16,27`, amber under €20, red
+  under €10), and `used`, what was spent this month (`€44,21`). Claude's usage endpoint gives
+  only the spend, so the fetcher counts `left` down from a figure set by hand
+  (`extra-usage.sh --set-remaining 16.27`, again after buying more). Read from
+  `~/.claude/cache/extra-usage.json` (`{"at": <unix s>, "extra_usage": {…}, "remaining":
+  <minor units>}`), left out once that file is six hours old. The section is left out with
+  neither file
+- **openrouter**: the same two counters for the pay-as-you-go balance (`left $9,78`, red under
+  $5; `used $41,22`), read from `~/.claude/cache/openrouter-credits.json` (`{"at": <unix s>,
+  "openrouter": {"total_credits": 50, "total_usage": 41.22}}`, as OpenRouter's credits endpoint
+  gives it); same six-hour staleness
 - **machine**: cpu (one-minute load against the CPUs), ram, swap and the root disk as the
   same blocks, and `slow N%` by the title while every task waits on memory or the disk
   (PSI `full avg10`, amber from 5%, red from 20%)

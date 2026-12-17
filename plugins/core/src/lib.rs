@@ -597,34 +597,30 @@ pub fn parse_usage(json: &str) -> Option<Usage> {
 pub struct ExtraUsage {
     pub at: i64,
     pub used: i64,
-    /// None while the account has no monthly limit.
-    pub limit: Option<i64>,
+    /// What is left of the credits bought, as the fetcher counts it down; None until it is set.
+    pub remaining: Option<i64>,
     pub currency: String,
     pub decimals: u32,
 }
 
 impl ExtraUsage {
-    /// The share of the monthly limit spent, in percent.
-    pub fn share(&self) -> Option<f64> {
-        self.limit
-            .map(|limit| self.used as f64 * 100.0 / limit as f64)
+    /// What is left to spend, never below zero: `€16,27`. None until the count is set.
+    pub fn left_label(&self) -> Option<String> {
+        let symbol = currency_symbol(&self.currency);
+        self.remaining
+            .map(|left| money(left.max(0), self.decimals, &symbol))
     }
 
-    /// What was spent against the limit: `€13,72/€20`.
-    pub fn label(&self) -> String {
-        let symbol = currency_symbol(&self.currency);
-        let used = money(self.used, self.decimals, &symbol);
-        match self.limit {
-            Some(limit) => format!("{used}/{}", money(limit, self.decimals, &symbol)),
-            None => used,
-        }
+    /// What was spent this month: `€44,21`.
+    pub fn spent_label(&self) -> String {
+        money(self.used, self.decimals, &currency_symbol(&self.currency))
     }
 }
 
 /// Reads the file the extra-usage fetcher writes: `{"at": 1797456909, "extra_usage":
-/// {"is_enabled": true, "monthly_limit": 2000, "used_credits": 1372.0, "currency": "EUR",
-/// "decimal_places": 2, …}}`, `extra_usage` as the endpoint gives it. None while credits are
-/// off; a missing limit shows the amount spent alone.
+/// {"is_enabled": true, "used_credits": 1372.0, "currency": "EUR", "decimal_places": 2, …},
+/// "remaining": 1627}`, `extra_usage` as the endpoint gives it and `remaining` in minor units as
+/// the fetcher counts it down. None while credits are off.
 pub fn parse_extra_usage(json: &str) -> Option<ExtraUsage> {
     let value: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
     let extra = &value["extra_usage"];
@@ -635,7 +631,7 @@ pub fn parse_extra_usage(json: &str) -> Option<ExtraUsage> {
     Some(ExtraUsage {
         at: value["at"].as_i64().unwrap_or(0),
         used: minor("used_credits")?.max(0),
-        limit: minor("monthly_limit").filter(|&l| l > 0),
+        remaining: value["remaining"].as_f64().map(|v| v.round() as i64),
         currency: extra["currency"].as_str().unwrap_or("").to_owned(),
         decimals: extra["decimal_places"].as_u64().unwrap_or(2).min(4) as u32,
     })
@@ -656,14 +652,14 @@ impl OpenRouterCredits {
         (self.total - self.used).max(0)
     }
 
-    /// The share of the bought credits already spent, in percent.
-    pub fn share(&self) -> f64 {
-        self.used as f64 * 100.0 / self.total as f64
+    /// What is left: `$9,78`.
+    pub fn left_label(&self) -> String {
+        money(self.left(), 2, "$")
     }
 
-    /// What is left: `$9,78`.
-    pub fn label(&self) -> String {
-        money(self.left(), 2, "$")
+    /// What was spent in all: `$41,22`.
+    pub fn spent_label(&self) -> String {
+        money(self.used, 2, "$")
     }
 }
 
@@ -1364,21 +1360,24 @@ mod tests {
 
     #[test]
     fn extra_usage_is_read_from_the_fetcher_file() {
-        let json = r#"{"at":1797456909,"extra_usage":{"is_enabled":true,"monthly_limit":2000,"used_credits":1372.0,"utilization":68.6,"currency":"EUR","decimal_places":2,"disabled_reason":null}}"#;
+        let json = r#"{"at":1797456909,"extra_usage":{"is_enabled":true,"monthly_limit":null,"used_credits":4421.0,"currency":"EUR","decimal_places":2},"remaining":1627}"#;
         let extra = parse_extra_usage(json).unwrap();
         assert_eq!(extra.at, 1797456909);
-        assert_eq!((extra.used, extra.limit), (1372, Some(2000)));
-        assert_eq!(extra.label(), "€13,72/€20");
-        assert!((extra.share().unwrap() - 68.6).abs() < 1e-9);
-        // Off, without a limit, or no file: nothing to show.
+        assert_eq!((extra.used, extra.remaining), (4421, Some(1627)));
+        assert_eq!(extra.left_label().as_deref(), Some("€16,27"));
+        assert_eq!(extra.spent_label(), "€44,21");
+        // Spent past the credits bought reads as nothing left.
+        let past = json.replace(r#""remaining":1627"#, r#""remaining":-40"#);
+        assert_eq!(
+            parse_extra_usage(&past).unwrap().left_label().as_deref(),
+            Some("€0")
+        );
+        // The count not set yet: only what was spent.
+        let unset = json.replace(r#","remaining":1627"#, r#","remaining":null"#);
+        assert_eq!(parse_extra_usage(&unset).unwrap().left_label(), None);
+        // Off, or no file: nothing to show.
         let off = json.replace(r#""is_enabled":true"#, r#""is_enabled":false"#);
         assert_eq!(parse_extra_usage(&off), None);
-        let no_limit = json.replace(r#""monthly_limit":2000"#, r#""monthly_limit":null"#);
-        let unlimited = parse_extra_usage(&no_limit).unwrap();
-        assert_eq!(
-            (unlimited.share(), unlimited.label()),
-            (None, "€13,72".to_owned())
-        );
         assert_eq!(parse_extra_usage(""), None);
     }
 
@@ -1388,11 +1387,11 @@ mod tests {
             r#"{"at":1797456909,"openrouter":{"total_credits":40,"total_usage":30.22035433}}"#;
         let credits = parse_openrouter(json).unwrap();
         assert_eq!((credits.total, credits.used), (4000, 3022));
-        assert_eq!(credits.label(), "$9,78");
-        assert!((credits.share() - 75.55).abs() < 1e-9);
+        assert_eq!(credits.left_label(), "$9,78");
+        assert_eq!(credits.spent_label(), "$30,22");
         // Overspent reads as nothing left; no credits bought or no file: nothing to show.
         let over = json.replace("30.22035433", "41");
-        assert_eq!(parse_openrouter(&over).unwrap().label(), "$0");
+        assert_eq!(parse_openrouter(&over).unwrap().left_label(), "$0");
         assert_eq!(parse_openrouter(&json.replace("40,", "0,")), None);
         assert_eq!(parse_openrouter(""), None);
     }

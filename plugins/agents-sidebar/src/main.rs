@@ -146,6 +146,28 @@ fn bar_line(label: &str, used: f64, share: &str, detail: &str, width: usize) -> 
     )
 }
 
+/// A plain line, a label and an amount, for a figure that only counts one way: no bar.
+fn counter_line(label: &str, value: &str, colour: (u8, u8, u8), width: usize) -> (String, usize) {
+    let used_cols = 1 + LABEL_COLS + 1 + text_width(value);
+    (
+        format!(
+            " {}{label:<LABEL_COLS$}{RESET} {}{BOLD}{value}{RESET}",
+            fg(DIM),
+            fg(colour),
+        ),
+        used_cols.min(width),
+    )
+}
+
+/// The colour of what is left to spend, in minor units: red under `alarm`, amber under twice it.
+fn left_colour(left: Option<i64>, alarm: i64) -> (u8, u8, u8) {
+    match left {
+        Some(l) if l < alarm => RED,
+        Some(l) if l < alarm * 2 => AMBER,
+        _ => TAB,
+    }
+}
+
 fn state_colour(state: State) -> (u8, u8, u8) {
     match state {
         State::NeedsYou => (250, 179, 135),
@@ -728,11 +750,16 @@ impl Sidebar {
                 lines.push(bar_line(label, used, &share, &reset, width));
             }
             if let Some(extra) = extra {
-                let (used, share) = match extra.share() {
-                    Some(percent) => (percent, format!("{:.0}%", percent.min(999.0))),
-                    None => (0.0, "--%".to_owned()),
-                };
-                lines.push(bar_line("€", used, &share, &extra.label(), width));
+                // Counters, not bars: what is left only goes down, and what was spent only up.
+                if let Some(left) = extra.left_label() {
+                    lines.push(counter_line(
+                        "left",
+                        &left,
+                        left_colour(extra.remaining, 1000),
+                        width,
+                    ));
+                }
+                lines.push(counter_line("used", &extra.spent_label(), DIM, width));
             }
             lines.push((String::new(), 0));
         }
@@ -742,14 +769,13 @@ impl Sidebar {
             .filter(|credits| now - credits.at < EXTRA_STALE_SECS);
         if let Some(credits) = openrouter {
             lines.push(section_title("openrouter", None, width));
-            let share = format!("{:.0}%", credits.share().min(999.0));
-            lines.push(bar_line(
-                "$",
-                credits.share(),
-                &share,
-                &credits.label(),
+            lines.push(counter_line(
+                "left",
+                &credits.left_label(),
+                left_colour(Some(credits.left()), 500),
                 width,
             ));
+            lines.push(counter_line("used", &credits.spent_label(), DIM, width));
             lines.push((String::new(), 0));
         }
         if let Some(system) = self.system {
