@@ -728,8 +728,11 @@ impl Sidebar {
                 lines.push(bar_line(label, used, &share, &reset, width));
             }
             if let Some(extra) = extra {
-                let share = format!("{:.0}%", extra.share().min(999.0));
-                lines.push(bar_line("€", extra.share(), &share, &extra.label(), width));
+                let (used, share) = match extra.share() {
+                    Some(percent) => (percent, format!("{:.0}%", percent.min(999.0))),
+                    None => (0.0, "--%".to_owned()),
+                };
+                lines.push(bar_line("€", used, &share, &extra.label(), width));
             }
             lines.push((String::new(), 0));
         }

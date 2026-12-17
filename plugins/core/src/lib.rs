@@ -597,32 +597,34 @@ pub fn parse_usage(json: &str) -> Option<Usage> {
 pub struct ExtraUsage {
     pub at: i64,
     pub used: i64,
-    pub limit: i64,
+    /// None while the account has no monthly limit.
+    pub limit: Option<i64>,
     pub currency: String,
     pub decimals: u32,
 }
 
 impl ExtraUsage {
     /// The share of the monthly limit spent, in percent.
-    pub fn share(&self) -> f64 {
-        self.used as f64 * 100.0 / self.limit as f64
+    pub fn share(&self) -> Option<f64> {
+        self.limit
+            .map(|limit| self.used as f64 * 100.0 / limit as f64)
     }
 
     /// What was spent against the limit: `€13,72/€20`.
     pub fn label(&self) -> String {
         let symbol = currency_symbol(&self.currency);
-        format!(
-            "{}/{}",
-            money(self.used, self.decimals, &symbol),
-            money(self.limit, self.decimals, &symbol)
-        )
+        let used = money(self.used, self.decimals, &symbol);
+        match self.limit {
+            Some(limit) => format!("{used}/{}", money(limit, self.decimals, &symbol)),
+            None => used,
+        }
     }
 }
 
 /// Reads the file the extra-usage fetcher writes: `{"at": 1797456909, "extra_usage":
 /// {"is_enabled": true, "monthly_limit": 2000, "used_credits": 1372.0, "currency": "EUR",
 /// "decimal_places": 2, …}}`, `extra_usage` as the endpoint gives it. None while credits are
-/// off or have no limit.
+/// off; a missing limit shows the amount spent alone.
 pub fn parse_extra_usage(json: &str) -> Option<ExtraUsage> {
     let value: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
     let extra = &value["extra_usage"];
@@ -630,11 +632,10 @@ pub fn parse_extra_usage(json: &str) -> Option<ExtraUsage> {
         return None;
     }
     let minor = |key: &str| extra[key].as_f64().map(|v| v.round() as i64);
-    let limit = minor("monthly_limit").filter(|&l| l > 0)?;
     Some(ExtraUsage {
         at: value["at"].as_i64().unwrap_or(0),
         used: minor("used_credits")?.max(0),
-        limit,
+        limit: minor("monthly_limit").filter(|&l| l > 0),
         currency: extra["currency"].as_str().unwrap_or("").to_owned(),
         decimals: extra["decimal_places"].as_u64().unwrap_or(2).min(4) as u32,
     })
@@ -1366,14 +1367,18 @@ mod tests {
         let json = r#"{"at":1797456909,"extra_usage":{"is_enabled":true,"monthly_limit":2000,"used_credits":1372.0,"utilization":68.6,"currency":"EUR","decimal_places":2,"disabled_reason":null}}"#;
         let extra = parse_extra_usage(json).unwrap();
         assert_eq!(extra.at, 1797456909);
-        assert_eq!((extra.used, extra.limit), (1372, 2000));
+        assert_eq!((extra.used, extra.limit), (1372, Some(2000)));
         assert_eq!(extra.label(), "€13,72/€20");
-        assert!((extra.share() - 68.6).abs() < 1e-9);
+        assert!((extra.share().unwrap() - 68.6).abs() < 1e-9);
         // Off, without a limit, or no file: nothing to show.
         let off = json.replace(r#""is_enabled":true"#, r#""is_enabled":false"#);
         assert_eq!(parse_extra_usage(&off), None);
         let no_limit = json.replace(r#""monthly_limit":2000"#, r#""monthly_limit":null"#);
-        assert_eq!(parse_extra_usage(&no_limit), None);
+        let unlimited = parse_extra_usage(&no_limit).unwrap();
+        assert_eq!(
+            (unlimited.share(), unlimited.label()),
+            (None, "€13,72".to_owned())
+        );
         assert_eq!(parse_extra_usage(""), None);
     }
 
