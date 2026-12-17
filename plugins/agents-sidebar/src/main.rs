@@ -156,15 +156,10 @@ fn counter_line(left: Option<(&str, (u8, u8, u8))>, spent: &str, width: usize) -
         ),
         None => (String::new(), 0),
     };
-    let right_cols = 4 + 1 + text_width(spent);
+    let right_cols = text_width(spent);
     let gap = width.saturating_sub(left_cols + right_cols + 1).max(2);
     (
-        format!(
-            "{left_text}{}{}used{RESET} {}{spent}{RESET}",
-            " ".repeat(gap),
-            fg(DIM),
-            fg(DIM),
-        ),
+        format!("{left_text}{}{}{spent}{RESET}", " ".repeat(gap), fg(DIM),),
         (left_cols + gap + right_cols).min(width),
     )
 }
