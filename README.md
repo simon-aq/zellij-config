@@ -66,7 +66,7 @@ From the top: the sessions, then the agents, then Claude's usage limits and the 
 - **usage**: Claude's five-hour window and week, as ten blocks of 10% (green, amber, red),
   the share used, and the time left (`2h 05m`) or the day and hour of the reset. Read from
   a file a Claude Code statusline script writes (default `~/.claude/cache/rate-limits.json`).
-  Under them, two plain counters (no bars: they only count one way) for the paid usage credits
+  Under them, two plain counters on one line (no bars: they only count one way) for the paid usage credits
   ("extra usage"): `left`, what is left of the credits bought (`€16,27`, amber under €20, red
   under €10), and `used`, what was spent this month (`€44,21`). Claude's usage endpoint gives
   only the spend, so the fetcher counts `left` down from a figure set by hand

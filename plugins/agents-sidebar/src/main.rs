@@ -146,16 +146,26 @@ fn bar_line(label: &str, used: f64, share: &str, detail: &str, width: usize) -> 
     )
 }
 
-/// A plain line, a label and an amount, for a figure that only counts one way: no bar.
-fn counter_line(label: &str, value: &str, colour: (u8, u8, u8), width: usize) -> (String, usize) {
-    let used_cols = 1 + LABEL_COLS + 1 + text_width(value);
+/// One plain line for a figure that only counts one way, no bar: what is left on the left edge
+/// and what was spent pushed to the right edge, so the line fills the sidebar's width.
+fn counter_line(left: Option<(&str, (u8, u8, u8))>, spent: &str, width: usize) -> (String, usize) {
+    let (left_text, left_cols) = match left {
+        Some((value, colour)) => (
+            format!(" {}left{RESET} {}{BOLD}{value}{RESET}", fg(DIM), fg(colour)),
+            1 + 4 + 1 + text_width(value),
+        ),
+        None => (String::new(), 0),
+    };
+    let right_cols = 4 + 1 + text_width(spent);
+    let gap = width.saturating_sub(left_cols + right_cols + 1).max(2);
     (
         format!(
-            " {}{label:<LABEL_COLS$}{RESET} {}{BOLD}{value}{RESET}",
+            "{left_text}{}{}used{RESET} {}{spent}{RESET}",
+            " ".repeat(gap),
             fg(DIM),
-            fg(colour),
+            fg(DIM),
         ),
-        used_cols.min(width),
+        (left_cols + gap + right_cols).min(width),
     )
 }
 
@@ -751,15 +761,14 @@ impl Sidebar {
             }
             if let Some(extra) = extra {
                 // Counters, not bars: what is left only goes down, and what was spent only up.
-                if let Some(left) = extra.left_label() {
-                    lines.push(counter_line(
-                        "left",
-                        &left,
-                        left_colour(extra.remaining, 1000),
-                        width,
-                    ));
-                }
-                lines.push(counter_line("used", &extra.spent_label(), DIM, width));
+                let left = extra
+                    .left_label()
+                    .map(|text| (text, left_colour(extra.remaining, 1000)));
+                lines.push(counter_line(
+                    left.as_ref().map(|(text, colour)| (text.as_str(), *colour)),
+                    &extra.spent_label(),
+                    width,
+                ));
             }
             lines.push((String::new(), 0));
         }
@@ -770,12 +779,13 @@ impl Sidebar {
         if let Some(credits) = openrouter {
             lines.push(section_title("openrouter", None, width));
             lines.push(counter_line(
-                "left",
-                &credits.left_label(),
-                left_colour(Some(credits.left()), 500),
+                Some((
+                    &credits.left_label(),
+                    left_colour(Some(credits.left()), 500),
+                )),
+                &credits.spent_label(),
                 width,
             ));
-            lines.push(counter_line("used", &credits.spent_label(), DIM, width));
             lines.push((String::new(), 0));
         }
         if let Some(system) = self.system {
