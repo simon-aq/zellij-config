@@ -806,7 +806,7 @@ pub fn parse_utc_offset(text: &str) -> Option<i64> {
 }
 
 /// When a limit resets, in local time: `18:00` within the next day, else with the weekday
-/// (`Fri 07:00`); empty once it has passed. `days` starts on Sunday.
+/// (`07:00 Fri`); empty once it has passed. `days` starts on Sunday.
 pub fn reset_label(resets_at: i64, now: i64, utc_offset: i64, days: &[String; 7]) -> String {
     if resets_at <= now {
         return String::new();
@@ -819,7 +819,7 @@ pub fn reset_label(resets_at: i64, now: i64, utc_offset: i64, days: &[String; 7]
     }
     // 1 January 1970 was a Thursday.
     let weekday = (local.div_euclid(86_400) + 4).rem_euclid(7) as usize;
-    format!("{} {time}", days[weekday])
+    format!("{time} {}", days[weekday])
 }
 
 /// How long until a limit resets, in hours and minutes (`2h 05m`, `45m`), so it reads the same
@@ -1626,7 +1626,7 @@ Filesystem 1024-blocks Used Available Capacity Mounted on
         // 2026-12-13 16:31 CET is 1797175860; resets at 18:00 CET and on Friday 07:00 CET.
         let now = 1797175860;
         assert_eq!(reset_label(1797181200, now, 3600, &days()), "18:00");
-        assert_eq!(reset_label(1797573600, now, 3600, &days()), "Fri 07:00");
+        assert_eq!(reset_label(1797573600, now, 3600, &days()), "07:00 Fri");
         assert_eq!(reset_label(now - 1, now, 3600, &days()), "");
     }
 

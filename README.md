@@ -52,7 +52,7 @@ From the top: the spaces, each with its agents under it, then Claude's usage and
  ──────────────────────────────────
  claude
  5h   ▮▮▮▯▯▯▯▯▯▯  32%  2h 05m
- 7d   ▮▯▯▯▯▯▯▯▯▯   4%  Fri 07h
+ 7d   ▮▯▯▯▯▯▯▯▯▯   4%  07:00 Fri
  left €16,27            €44,21
                           IN   OUT
  opus 5.5         65%    77M  361k
@@ -86,7 +86,7 @@ From the top: the spaces, each with its agents under it, then Claude's usage and
   into `~/.claude/cache/usage-breakdown.json`, left out once it is an hour old. The shares are a
   relative weight, not your quota
 - **usage**: Claude's five-hour window and week, as ten blocks of 10% (green, amber, red),
-  the share used, and the time left (`2h 05m`) or the day and hour of the reset. Read from
+  the share used, and the time left (`2h 05m`) or the hour and day of the reset (`07:00 Fri`). Read from
   a file a Claude Code statusline script writes (default `~/.claude/cache/rate-limits.json`).
   Under them, two plain counters on one line (no bars: they only count one way) for the paid usage credits
   ("extra usage"): `left`, what is left of the credits bought (`€16,27`, amber under €20, red

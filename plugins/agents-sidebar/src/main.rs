@@ -13,7 +13,7 @@
 //!   space to switch.
 //! - at the bottom, Claude's usage limits: the five-hour window and the week, each as ten
 //!   blocks of 10% (green, then amber, then red), the share used and when it resets: how long
-//!   until then for the five hours (`2h 05m`), the local day and hour for the week. Read every
+//!   until then for the five hours (`2h 05m`), the local hour and day for the week. Read every
 //!   20 seconds from a file a Claude Code statusline script writes (Claude Code gives the
 //!   limits to statusline scripts on subscription plans). Under them, the paid usage credits
 //!   ("extra usage") spent this month against their limit (`€13,72/€20`), from a file a
@@ -879,7 +879,7 @@ cat "$f" 2>/dev/null"#;
                     "--%".to_owned()
                 };
                 // The five hours as time left, which reads the same in any time zone; the
-                // week as a local day and hour, which time left would make long.
+                // week as a local hour and day, which time left would make long.
                 let reset = if label == "5h" {
                     time_left(limit.resets_at, now)
                 } else {
