@@ -49,11 +49,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agents_core::{
     age, age_columns, clean_title, filled_blocks, group_by_session, layout_child, parse_argos,
-    parse_breakdown, parse_child_records, parse_extra_usage, parse_openrouter, parse_system,
-    parse_usage, parse_utc_offset, reset_label, sort, status_note, system_meters,
-    tab_name_from_title, text_width, time_left, tokens_label, truncate, Agent, Breakdown,
-    ChildRecord, ExtraUsage, OpenRouterCredits, State, System, Usage, ARGOS_SCRIPT, SPINNER,
-    SYSTEM_SCRIPT,
+    parse_backup, parse_breakdown, parse_child_records, parse_extra_usage, parse_openrouter,
+    parse_system, parse_usage, parse_utc_offset, reset_label, sort, status_note, system_meters,
+    tab_name_from_title, text_width, time_left, tokens_label, truncate, Agent, BackupBucket,
+    Breakdown, ChildRecord, ExtraUsage, OpenRouterCredits, State, System, Usage, ARGOS_SCRIPT,
+    SPINNER, SYSTEM_SCRIPT,
 };
 use zellij_tile::prelude::*;
 
@@ -84,6 +84,8 @@ const USAGE_SECS: u64 = 20;
 const BREAKDOWN_STALE_SECS: i64 = 3600;
 /// Age after which the credits file is too old to show: its fetcher has stopped.
 const EXTRA_STALE_SECS: i64 = 6 * 3600;
+/// Hours after which the backup bucket's reading is flagged as old (the fetcher runs hourly).
+const BACKUP_STALE_HOURS: i64 = 3;
 /// Seconds between reads of the machine's load, and the idle redraw of the sidebar in view.
 const SYSTEM_SECS: u64 = 10;
 /// The stall (PSI `full avg10`, percent) from which "slow" shows, in amber, then red.
@@ -367,6 +369,9 @@ struct Sidebar {
     /// The OpenRouter balance as last read.
     openrouter: Option<OpenRouterCredits>,
     openrouter_file: String,
+    /// The backup bucket's use against its cap as last read.
+    backup: Option<BackupBucket>,
+    backup_file: String,
     day_names: [String; 7],
     /// The machine's load as last read, and when.
     system: Option<System>,
@@ -413,6 +418,10 @@ impl ZellijPlugin for Sidebar {
         self.extra_file = configuration.get("extra_file").cloned().unwrap_or_default();
         self.openrouter_file = configuration
             .get("openrouter_file")
+            .cloned()
+            .unwrap_or_default();
+        self.backup_file = configuration
+            .get("backup_file")
             .cloned()
             .unwrap_or_default();
         self.usage_title = configuration
@@ -553,6 +562,12 @@ impl ZellijPlugin for Sidebar {
                 let credits = parse_openrouter(&String::from_utf8_lossy(&stdout));
                 let changed = credits != self.openrouter;
                 self.openrouter = credits;
+                changed
+            }
+            Event::RunCommandResult(_, stdout, _, context) if context.contains_key("backup") => {
+                let backup = parse_backup(&String::from_utf8_lossy(&stdout));
+                let changed = backup != self.backup;
+                self.backup = backup;
                 changed
             }
             Event::RunCommandResult(_, stdout, _, context) if context.contains_key("children") => {
@@ -951,6 +966,16 @@ cat "$f" 2>/dev/null"#;
             ],
             BTreeMap::from([("openrouter".to_owned(), String::new())]),
         );
+        run_command(
+            &[
+                "sh",
+                "-c",
+                r#"cat "${1:-$HOME/.claude/cache/backup-bucket.json}" 2>/dev/null"#,
+                "sh",
+                &self.backup_file,
+            ],
+            BTreeMap::from([("backup".to_owned(), String::new())]),
+        );
     }
 
     /// Reads the machine's load, and zj-task's records of child tasks, again, at most every
@@ -1049,6 +1074,25 @@ cat "$f" 2>/dev/null"#;
                 &credits.left_label(),
                 left_colour(Some(credits.left()), 500),
                 &credits.spent_label(),
+                width,
+            ));
+            lines.push((String::new(), 0));
+        }
+        if let Some(backup) = &self.backup {
+            // Never hidden for being old: a bucket nobody can read any more is the case this
+            // section exists to show, so an old reading is flagged in red instead.
+            let old_hours = (now - backup.at) / 3600;
+            let warning =
+                (old_hours >= BACKUP_STALE_HOURS).then(|| (format!("⚠ {old_hours}h"), RED));
+            lines.push(section_title("backup", warning, width));
+            let name = truncate(&backup.name, width.saturating_sub(1));
+            lines.push((format!(" {}{name}{RESET}", fg(DIM)), 1 + text_width(&name)));
+            let share = format!("{:.0}%", backup.share().min(999.0));
+            lines.push(bar_line(
+                "used",
+                backup.share(),
+                &share,
+                &backup.detail(),
                 width,
             ));
             lines.push((String::new(), 0));

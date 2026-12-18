@@ -756,6 +756,49 @@ pub fn parse_openrouter(json: &str) -> Option<OpenRouterCredits> {
     })
 }
 
+/// A backup bucket's name, what is stored in it and the most it may hold, as a fetcher saved them,
+/// with when it saved them. Sizes in bytes, counted in decimal gigabytes as storage providers bill.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BackupBucket {
+    pub at: i64,
+    pub name: String,
+    pub used: u64,
+    pub cap: u64,
+}
+
+impl BackupBucket {
+    /// How full the bucket is, in percent (past 100 when the cap is exceeded).
+    pub fn share(&self) -> f64 {
+        self.used as f64 / self.cap as f64 * 100.0
+    }
+
+    /// The figures behind the bar: `10.3/10G`.
+    pub fn detail(&self) -> String {
+        // One decimal on what is stored, always: 10.3 against a cap of 10 must not read 10/10.
+        format!(
+            "{:.1}/{}G",
+            self.used as f64 / 1e9,
+            short_number(self.cap as f64 / 1e9)
+        )
+    }
+}
+
+/// Reads the file the fetcher writes: `{"at": 1797456909, "backup": {"bucket": "name",
+/// "used_bytes": 10326306818, "cap_bytes": 10000000000}}`. None without a name or a cap.
+pub fn parse_backup(json: &str) -> Option<BackupBucket> {
+    let value: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
+    let backup = &value["backup"];
+    Some(BackupBucket {
+        at: value["at"].as_i64().unwrap_or(0),
+        name: backup["bucket"]
+            .as_str()
+            .filter(|n| !n.is_empty())?
+            .to_owned(),
+        used: backup["used_bytes"].as_u64()?,
+        cap: backup["cap_bytes"].as_u64().filter(|&c| c > 0)?,
+    })
+}
+
 /// The sign for a currency code: `€` for EUR; the code itself, with a space, for one unknown.
 fn currency_symbol(code: &str) -> String {
     match code {
@@ -1509,6 +1552,23 @@ mod tests {
         .map(tokens_label)
         .collect();
         assert_eq!(shown, ["812", "24k", "9.9M", "2.5G", "75M", "31G"]);
+    }
+
+    #[test]
+    fn a_backup_bucket_shows_its_name_use_and_cap() {
+        let json = r#"{"at":1797456909,"backup":{"bucket":"offsite","used_bytes":10326306818,"cap_bytes":10000000000}}"#;
+        let bucket = parse_backup(json).unwrap();
+        assert_eq!(bucket.name, "offsite");
+        assert_eq!(bucket.detail(), "10.3/10G");
+        assert!(
+            bucket.share() > 100.0,
+            "a bucket past its cap reads over 100%"
+        );
+        let small = json.replace("10326306818", "2500000000");
+        assert_eq!(parse_backup(&small).unwrap().detail(), "2.5/10G");
+        assert_eq!(parse_backup(&json.replace("10000000000", "0")), None);
+        assert_eq!(parse_backup(&json.replace("offsite", "")), None);
+        assert_eq!(parse_backup(""), None);
     }
 
     #[test]
