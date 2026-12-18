@@ -89,8 +89,8 @@ From the top: the spaces, each with its agents under it, then Claude's usage and
   `~/.claude/cache/extra-usage.json` (`{"at": <unix s>, "extra_usage": {…}, "remaining":
   <minor units>}`), left out once that file is six hours old. The section is left out with
   neither file
-- **openrouter**: the same two counters for the pay-as-you-go balance (`left $9,78`, red under
-  $5; `$41,22` in that column), read from `~/.claude/cache/openrouter-credits.json` (`{"at": <unix s>,
+- **openrouter**: the pay-as-you-go balance on one line, what is left and what was spent,
+  side by side (`left $9,78 / $41,22`; the left in red under $5), read from `~/.claude/cache/openrouter-credits.json` (`{"at": <unix s>,
   "openrouter": {"total_credits": 50, "total_usage": 41.22}}`, as OpenRouter's credits endpoint
   gives it); same six-hour staleness
 - **machine**: cpu (one-minute load against the CPUs), ram, swap and the root disk as the
