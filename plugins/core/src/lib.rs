@@ -647,10 +647,22 @@ pub struct Share {
     pub output: u64,
 }
 
+/// How much of the seven-day limit went today, against an even share of a seventh a day.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Daily {
+    /// Percent of the daily share used: 0 to well over 100, a pace and never a block.
+    pub pct: f64,
+    /// 1 to 7: which 24-hour slice of the limit's week this is.
+    pub day: u32,
+    /// The starting point is the first snapshot of the slice, not its start: it undercounts.
+    pub partial: bool,
+}
+
 /// Where this week's Claude usage went, as `claude-usage --summary` writes it, with when.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Breakdown {
     pub at: i64,
+    pub daily: Option<Daily>,
     /// Claude models, family by family, the biggest share first: "opus", "sonnet"…
     pub models: Vec<Share>,
     /// Subagents and headless `claude -p` runs: they overlap the models.
@@ -677,8 +689,14 @@ pub fn parse_breakdown(json: &str) -> Option<Breakdown> {
     if models.is_empty() {
         return None;
     }
+    let daily = value["daily"]["pct"].as_f64().map(|pct| Daily {
+        pct,
+        day: value["daily"]["day"].as_u64().unwrap_or(1).clamp(1, 7) as u32,
+        partial: value["daily"]["partial"].as_bool().unwrap_or(false),
+    });
     Some(Breakdown {
         at: value["at"].as_i64().unwrap_or(0),
+        daily,
         models,
         subagent: share("subagents", &value["subagent"]),
         headless: share("auto jobs", &value["headless"]),
@@ -1443,7 +1461,14 @@ mod tests {
         let json = r#"{"at":1797586234,"from":1797573600,"headless":{"input":2860848,"output":11307,"share":7.0},"models":[{"name":"opus","share":64.6,"input":75836428,"output":358756},{"name":"sonnet","share":34.6,"input":26916666,"output":127184}],"subagent":{"share":36.0,"input":39077025,"output":235824}}"#;
         let b = parse_breakdown(json).unwrap();
         assert_eq!(b.at, 1797586234);
+        assert_eq!(b.daily, None);
         assert_eq!(b.models.len(), 2);
+        let with_daily = json.replace(
+            r#""subagent":"#,
+            r#""daily":{"used":5.0,"budget":14.3,"pct":35.0,"day":1,"partial":false},"subagent":"#,
+        );
+        let d = parse_breakdown(&with_daily).unwrap().daily.unwrap();
+        assert_eq!((d.pct, d.day, d.partial), (35.0, 1, false));
         assert_eq!(
             (
                 b.models[0].name.as_str(),

@@ -70,6 +70,13 @@ From the top: the spaces, each with its agents under it, then Claude's usage and
   and press `Enter`, to jump to that agent in whatever session it runs
 - **child tasks** (agents `layouts/task.sh -p` opened floating over a tab) hang under the
   tab's own agent, each by its own name, with the last note it reported on the line below
+- **1d**, a third bar under `5h` and `7d`: how much of today's even share of the week has gone, as a
+  pace (it passes 100% and never blocks anything). The week is the seven-day limit's, cut into
+  24-hour slices from its reset; each day's share is a seventh of the limit (14,3 points). The
+  figure is how far the limit's percentage rose since the slice began, so the first day of a week
+  is exact and later days need the history `claude-usage --summary` keeps in
+  `~/.claude/cache/usage-history.jsonl` (`~` after the day marks a day whose start was not
+  recorded). The limit's percentage is a whole number: one point is 7% of the day's share
 - **usage breakdown**: under the limits, where this week's usage went since the seven-day limit
   last reset, one row each: every Claude model with its version (`opus 5.5`), then `subagents` (the helpers a
   session launches) and `auto jobs` (headless `claude -p` runs); both overlap the models. Name, share (in the column of the limits' shares above; amber from

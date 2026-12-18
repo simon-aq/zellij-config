@@ -887,6 +887,18 @@ cat "$f" 2>/dev/null"#;
                 };
                 lines.push(bar_line(label, used, &share, &reset, width));
             }
+            // Today's share of the week: the seven-day limit divided evenly, as a pace. It goes
+            // past 100% (full bar, red) and never blocks anything.
+            if let Some(daily) = self
+                .breakdown
+                .as_ref()
+                .filter(|b| now - b.at < BREAKDOWN_STALE_SECS)
+                .and_then(|b| b.daily)
+            {
+                let share = format!("{:.0}%", daily.pct);
+                let detail = format!("{}/7{}", daily.day, if daily.partial { " ~" } else { "" });
+                lines.push(bar_line("1d", daily.pct, &share, &detail, width));
+            }
             if let Some(extra) = extra {
                 // Counters, not bars: what is left only goes down, and what was spent only up.
                 let left = extra
