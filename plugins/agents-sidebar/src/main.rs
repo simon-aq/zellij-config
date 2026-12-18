@@ -181,13 +181,16 @@ fn breakdown_lines(breakdown: &Breakdown, width: usize) -> Vec<(String, usize)> 
         let (mut text, mut cols) = (String::new(), 0);
         for (label, share) in items {
             let value = format!("{share:.0}%");
-            let item_cols = 1 + text_width(&label) + 1 + text_width(&value) + 1;
+            // Two spaces between items, one before the first.
+            let gap = if text.is_empty() { 1 } else { 2 };
+            let item_cols = gap + text_width(&label) + 1 + text_width(&value);
             if cols + item_cols > width {
                 break;
             }
             let colour = if share >= 50.0 { AMBER } else { TAB };
             text.push_str(&format!(
-                " {}{label}{RESET} {}{BOLD}{value}{RESET}",
+                "{}{}{label}{RESET} {}{BOLD}{value}{RESET}",
+                " ".repeat(gap),
                 fg(DIM),
                 fg(colour)
             ));
