@@ -76,6 +76,8 @@ const BADGE_FG: (u8, u8, u8) = (17, 17, 27);
 const GREEN: (u8, u8, u8) = (166, 227, 161);
 const AMBER: (u8, u8, u8) = (249, 226, 175);
 const RED: (u8, u8, u8) = (243, 139, 168);
+/// The red mixed into the dim grey, for a warning that is part of a quiet line, not a headline.
+const RED_DIM: (u8, u8, u8) = (190, 124, 150);
 const UNUSED: (u8, u8, u8) = (69, 71, 90);
 const RESET_TIME: (u8, u8, u8) = (186, 194, 222);
 /// Seconds between reads of the usage file.
@@ -1103,12 +1105,12 @@ cat "$f" 2>/dev/null"#;
                 Some((at, id)) => (
                     format!("{} {id}", short_stamp(*at, self.utc_offset)),
                     if now - at > BACKUP_LAST_SECS {
-                        RED
+                        RED_DIM
                     } else {
                         DIM
                     },
                 ),
-                None => ("none".to_owned(), RED),
+                None => ("none".to_owned(), RED_DIM),
             };
             let stamp = truncate(&stamp, width.saturating_sub(6));
             lines.push((
