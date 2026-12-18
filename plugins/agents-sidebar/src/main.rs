@@ -221,6 +221,26 @@ fn breakdown_lines(breakdown: &Breakdown, width: usize) -> Vec<(String, usize)> 
     std::iter::once(header).chain(rows).collect()
 }
 
+/// What is left and what was spent, side by side with a slash: `left $7,07 / $42,93`.
+fn balance_line(
+    left: &str,
+    left_colour: (u8, u8, u8),
+    spent: &str,
+    width: usize,
+) -> (String, usize) {
+    let used = 1 + 4 + 1 + text_width(left) + 3 + text_width(spent);
+    (
+        format!(
+            " {}left{RESET} {}{BOLD}{left}{RESET} {}/{RESET} {}{spent}{RESET}",
+            fg(DIM),
+            fg(left_colour),
+            fg(DIM),
+            fg(RESET_TIME),
+        ),
+        used.min(width),
+    )
+}
+
 /// The colour of what is left to spend, in minor units: red under `alarm`, amber under twice it.
 fn left_colour(left: Option<i64>, alarm: i64) -> (u8, u8, u8) {
     match left {
@@ -857,6 +877,8 @@ cat "$f" 2>/dev/null"#;
                 .as_ref()
                 .filter(|b| now - b.at < BREAKDOWN_STALE_SECS)
             {
+                // A blank row apart from the bars above, so the table does not crowd them.
+                lines.push((String::new(), 0));
                 lines.extend(breakdown_lines(breakdown, width));
             }
             lines.push((String::new(), 0));
@@ -867,11 +889,9 @@ cat "$f" 2>/dev/null"#;
             .filter(|credits| now - credits.at < EXTRA_STALE_SECS);
         if let Some(credits) = openrouter {
             lines.push(section_title("openrouter", None, width));
-            lines.push(counter_line(
-                Some((
-                    &credits.left_label(),
-                    left_colour(Some(credits.left()), 500),
-                )),
+            lines.push(balance_line(
+                &credits.left_label(),
+                left_colour(Some(credits.left()), 500),
                 &credits.spent_label(),
                 width,
             ));
