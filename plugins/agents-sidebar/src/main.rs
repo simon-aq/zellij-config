@@ -120,6 +120,30 @@ fn section_title(
 
 /// One bar: the label, ten blocks of 10% (green, then amber, then red; unused grey), the
 /// share and the figures after it.
+/// Colours a figure so its unit does not read as part of the number: the digits and the marks
+/// inside a number (`.` `,` `:`) in `number`, everything else (the percent, dollar and euro signs,
+/// M, k, G, h, m, the slash, day names) in the dim colour. A space takes the colour of the run
+/// it sits in.
+fn figure(text: &str, number: (u8, u8, u8)) -> String {
+    let mut out = fg(number);
+    let mut in_number = true;
+    for c in text.chars() {
+        let is_number = match c {
+            '0'..='9' | '.' | ',' | ':' => Some(true),
+            ' ' => None,
+            _ => Some(false),
+        };
+        if let Some(is_number) = is_number {
+            if is_number != in_number {
+                out.push_str(&fg(if is_number { number } else { DIM }));
+                in_number = is_number;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn bar_line(label: &str, used: f64, share: &str, detail: &str, width: usize) -> (String, usize) {
     let filled = filled_blocks(used);
     let blocks: String = (1..=10)
@@ -141,10 +165,10 @@ fn bar_line(label: &str, used: f64, share: &str, detail: &str, width: usize) -> 
     let used_cols = 1 + LABEL_COLS + 1 + 10 + 1 + text_width(share).max(4) + 2 + text_width(detail);
     (
         format!(
-            " {}{label:<LABEL_COLS$}{RESET} {blocks}{RESET} {}{BOLD}{share:>4}{RESET}  {}{detail}{RESET}",
+            " {}{label:<LABEL_COLS$}{RESET} {blocks}{RESET} {BOLD}{}{RESET}  {}{RESET}",
             fg(DIM),
-            fg(share_colour),
-            fg(RESET_TIME),
+            figure(&format!("{share:>4}"), share_colour),
+            figure(detail, RESET_TIME),
         ),
         used_cols.min(width),
     )
@@ -158,7 +182,11 @@ const DETAIL_COL: usize = 1 + LABEL_COLS + 1 + 10 + 1 + 4 + 2;
 fn counter_line(left: Option<(&str, (u8, u8, u8))>, spent: &str, width: usize) -> (String, usize) {
     let (left_text, left_cols) = match left {
         Some((value, colour)) => (
-            format!(" {}left{RESET} {}{BOLD}{value}{RESET}", fg(DIM), fg(colour)),
+            format!(
+                " {}left{RESET} {BOLD}{}{RESET}",
+                fg(DIM),
+                figure(value, colour)
+            ),
             1 + 4 + 1 + text_width(value),
         ),
         None => (String::new(), 0),
@@ -166,9 +194,9 @@ fn counter_line(left: Option<(&str, (u8, u8, u8))>, spent: &str, width: usize) -
     let gap = DETAIL_COL.saturating_sub(left_cols).max(2);
     (
         format!(
-            "{left_text}{}{}{spent}{RESET}",
+            "{left_text}{}{}{RESET}",
             " ".repeat(gap),
-            fg(RESET_TIME),
+            figure(spent, RESET_TIME),
         ),
         (left_cols + gap + text_width(spent)).min(width),
     )
@@ -177,7 +205,7 @@ fn counter_line(left: Option<(&str, (u8, u8, u8))>, spent: &str, width: usize) -
 /// Under the limits, where this week's usage went: a header with IN (yellow) and OUT (green)
 /// once, then one row each for the Claude models, subagents and headless runs (which overlap
 /// the models). Name, then the share in the column of the bars' shares above (amber from half:
-/// the model is the lever), then what it read and wrote under IN and OUT; what it read counts
+/// the model is the lever), then what it read and wrote under IN and OUT, left-aligned; what it read counts
 /// the cache, which is almost all of it.
 fn breakdown_lines(breakdown: &Breakdown, width: usize) -> Vec<(String, usize)> {
     // The bars' share column ends here: margin, label, blank, ten blocks, blank, share.
@@ -186,7 +214,7 @@ fn breakdown_lines(breakdown: &Breakdown, width: usize) -> Vec<(String, usize)> 
     let used = SHARE_END + 2 + FIELD + 1 + FIELD;
     let header = (
         format!(
-            "{}{BOLD}{}{:>FIELD$}{RESET} {}{BOLD}{:>FIELD$}{RESET}",
+            "{}{BOLD}{}{:<FIELD$}{RESET} {}{BOLD}{:<FIELD$}{RESET}",
             " ".repeat(SHARE_END + 2),
             fg(AGE),
             "IN",
@@ -206,13 +234,11 @@ fn breakdown_lines(breakdown: &Breakdown, width: usize) -> Vec<(String, usize)> 
         let colour = if row.share >= 50.0 { AMBER } else { TAB };
         (
             format!(
-                " {}{label:<w$}{RESET}{}{BOLD}{share:>4}{RESET}  {}{:>FIELD$}{RESET} {}{:>FIELD$}{RESET}",
+                " {}{label:<w$}{RESET}{BOLD}{}{RESET}  {}{RESET} {}{RESET}",
                 fg(DIM),
-                fg(colour),
-                fg(AGE),
-                tokens_label(row.input),
-                fg(GREEN),
-                tokens_label(row.output),
+                figure(&format!("{share:>4}"), colour),
+                figure(&format!("{:<FIELD$}", tokens_label(row.input)), AGE),
+                figure(&format!("{:<FIELD$}", tokens_label(row.output)), GREEN),
                 w = SHARE_END - 5,
             ),
             used.min(width),
@@ -231,11 +257,11 @@ fn balance_line(
     let used = 1 + 4 + 1 + text_width(left) + 3 + text_width(spent);
     (
         format!(
-            " {}left{RESET} {}{BOLD}{left}{RESET} {}/{RESET} {}{spent}{RESET}",
+            " {}left{RESET} {BOLD}{}{RESET} {}/{RESET} {}{RESET}",
             fg(DIM),
-            fg(left_colour),
+            figure(left, left_colour),
             fg(DIM),
-            fg(RESET_TIME),
+            figure(spent, RESET_TIME),
         ),
         used.min(width),
     )
