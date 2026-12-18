@@ -48,11 +48,12 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agents_core::{
-    age, age_columns, clean_title, filled_blocks, group_by_session, layout_child, parse_breakdown,
-    parse_child_records, parse_extra_usage, parse_openrouter, parse_system, parse_usage,
-    parse_utc_offset, reset_label, sort, status_note, system_meters, tab_name_from_title,
-    text_width, time_left, tokens_label, truncate, Agent, Breakdown, ChildRecord, ExtraUsage,
-    OpenRouterCredits, State, System, Usage, SPINNER, SYSTEM_SCRIPT,
+    age, age_columns, clean_title, filled_blocks, group_by_session, layout_child, parse_argos,
+    parse_breakdown, parse_child_records, parse_extra_usage, parse_openrouter, parse_system,
+    parse_usage, parse_utc_offset, reset_label, sort, status_note, system_meters,
+    tab_name_from_title, text_width, time_left, tokens_label, truncate, Agent, Breakdown,
+    ChildRecord, ExtraUsage, OpenRouterCredits, State, System, Usage, ARGOS_SCRIPT, SPINNER,
+    SYSTEM_SCRIPT,
 };
 use zellij_tile::prelude::*;
 
@@ -377,6 +378,8 @@ struct Sidebar {
     /// The child tasks zj-task recorded, read with the machine's load: in other sessions they
     /// are the only way to tell a child from its tab's agent.
     children: Vec<ChildRecord>,
+    /// The second Argos's pass started, while one runs: it has no tab to show it.
+    argos_since: Option<u64>,
     /// Until when the usage popup stays up (milliseconds, 0 when it is down), and how many timers
     /// were asked for it beside the sidebar's own (any timer event may be either).
     popup_until_ms: u64,
@@ -549,6 +552,12 @@ impl ZellijPlugin for Sidebar {
                 let changed = children != self.children;
                 self.children = children;
                 changed && self.refresh()
+            }
+            Event::RunCommandResult(_, stdout, _, context) if context.contains_key("argos") => {
+                let since = parse_argos(&String::from_utf8_lossy(&stdout));
+                let changed = since != self.argos_since;
+                self.argos_since = since;
+                changed
             }
             Event::RunCommandResult(_, stdout, _, context) if context.contains_key("system") => {
                 let system = parse_system(&String::from_utf8_lossy(&stdout));
@@ -955,6 +964,10 @@ cat "$f" 2>/dev/null"#;
             ],
             BTreeMap::from([("children".to_owned(), String::new())]),
         );
+        run_command(
+            &["sh", "-c", ARGOS_SCRIPT],
+            BTreeMap::from([("argos".to_owned(), String::new())]),
+        );
     }
 
     /// The bottom of the sidebar: a rule, then Claude's usage and the machine, each a title
@@ -1028,6 +1041,16 @@ cat "$f" 2>/dev/null"#;
                 &credits.left_label(),
                 left_colour(Some(credits.left()), 500),
                 &credits.spent_label(),
+                width,
+            ));
+            lines.push((String::new(), 0));
+        }
+        if let Some(since) = self.argos_since {
+            // A run with no tab: a title with how long the pass has been going.
+            let elapsed = age(now_ms(), since * 1000, &self.now_label);
+            lines.push(section_title(
+                "argos",
+                Some((format!("● {elapsed}"), AMBER)),
                 width,
             ));
             lines.push((String::new(), 0));

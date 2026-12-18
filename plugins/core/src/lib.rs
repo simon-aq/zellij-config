@@ -840,6 +840,20 @@ pub fn time_left(resets_at: i64, now: i64) -> String {
 pub const SYSTEM_SCRIPT: &str =
     "nproc; cat /proc/loadavg /proc/meminfo /proc/pressure/memory /proc/pressure/io; df -Pk /";
 
+/// Prints, when mneme's Argos is running, the epoch second its pass started, which
+/// [`parse_argos`] reads; prints nothing otherwise. An Argos run has no tab, so this is the only
+/// way to see it. The pass holds a flock on `run.lock` for its whole length and opens the file
+/// for writing at the start, so the lock says it is running and the file's mtime says since
+/// when. /proc/locks is read, not the lock tried: trying it could make a pass that starts at that
+/// moment believe another one runs. `$1` is the lock file when it is not mneme's default.
+pub const ARGOS_SCRIPT: &str = r#"f="${1:-/var/lib/mneme/argos/run.lock}"
+[ -e "$f" ] && grep -q ":$(stat -c %i "$f") " /proc/locks 2>/dev/null && stat -c %Y "$f""#;
+
+/// The second Argos's pass started, as [`ARGOS_SCRIPT`] prints it; none when it is not running.
+pub fn parse_argos(text: &str) -> Option<u64> {
+    text.trim().parse().ok().filter(|&secs| secs > 0)
+}
+
 /// How loaded the machine is, as [`SYSTEM_SCRIPT`] prints it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct System {
@@ -1568,6 +1582,14 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
         assert_eq!(system.disk, Some((324565460, 527319480, 65.0)));
         // The worse of memory's and IO's "full", never a "some" line.
         assert_eq!(system.stall, Some(45.02));
+    }
+
+    #[test]
+    fn argos_runs_when_the_script_prints_a_start_second() {
+        assert_eq!(parse_argos("1796743957\n"), Some(1_796_743_957));
+        assert_eq!(parse_argos(""), None);
+        assert_eq!(parse_argos("0"), None);
+        assert_eq!(parse_argos("stat: cannot stat"), None);
     }
 
     #[test]
