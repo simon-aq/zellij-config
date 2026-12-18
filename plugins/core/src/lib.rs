@@ -680,8 +680,8 @@ pub fn parse_breakdown(json: &str) -> Option<Breakdown> {
     Some(Breakdown {
         at: value["at"].as_i64().unwrap_or(0),
         models,
-        subagent: share("sub", &value["subagent"]),
-        headless: share("jobs", &value["headless"]),
+        subagent: share("subagents", &value["subagent"]),
+        headless: share("auto jobs", &value["headless"]),
     })
 }
 
@@ -1453,10 +1453,13 @@ mod tests {
             ),
             ("opus", 64.6, 75836428, 358756)
         );
-        assert_eq!((b.subagent.name.as_str(), b.subagent.share), ("sub", 36.0));
+        assert_eq!(
+            (b.subagent.name.as_str(), b.subagent.share),
+            ("subagents", 36.0)
+        );
         assert_eq!(
             (b.headless.name.as_str(), b.headless.output),
-            ("jobs", 11307)
+            ("auto jobs", 11307)
         );
         // Nothing to show without a model, or without a file.
         assert_eq!(parse_breakdown(r#"{"at":1,"models":[]}"#), None);
