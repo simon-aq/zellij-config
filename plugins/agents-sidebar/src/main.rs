@@ -384,6 +384,8 @@ struct Sidebar {
     /// were asked for it beside the sidebar's own (any timer event may be either).
     popup_until_ms: u64,
     popup_timers: u32,
+    /// The minute (since the epoch) the last timer tick drew: ages change once a minute.
+    drawn_minute: u64,
 }
 
 /// What a click on a line of the sidebar does.
@@ -515,7 +517,13 @@ impl ZellijPlugin for Sidebar {
                 self.read_usage();
                 self.read_system();
                 self.arm_timer();
-                true
+                // Redraw only for what a tick itself changes: the spinner while an agent
+                // works, and the ages and times left, which read in whole minutes. What a
+                // read brings is redrawn when its result differs.
+                let minute = now_ms() / 60_000;
+                let minute_changed = minute != self.drawn_minute;
+                self.drawn_minute = minute;
+                minute_changed || self.rows.iter().any(|a| a.state == State::Working)
             }
             Event::RunCommandResult(_, stdout, _, context) if context.contains_key("usage") => {
                 // The machine's UTC offset on the first line, the usage file after it.
