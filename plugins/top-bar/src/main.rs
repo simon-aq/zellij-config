@@ -1,7 +1,7 @@
 //! top-bar: a one-line Zellij bar with flat tabs, a badge naming the machine, and what needs you.
 //!
 //! ```text
-//!   docs-portal    api-gateway    bash              ● 1 need you   core   my-server
+//!   docs-portal    api-gateway    bash              ✗ 1 failed   core   my-server
 //! ```
 //!
 //! - the tabs as flat blocks, the current one highlighted; a tab whose agent needs you or
@@ -19,7 +19,7 @@
 //!   /exit ends it, so its SessionEnd hooks run (they can park its work card), the bar waits
 //!   up to 30 s for them to leave (layouts/close-tab.sh, built into the plugin), then closes
 //!   the tab. A click anywhere else, or three seconds, leaves the tab as it was;
-//! - on the right: how many agents need you or failed, across every session; the input mode,
+//! - on the right: how many agents failed, across every session; the input mode,
 //!   only while it is not the default locked mode; the session name; and a badge with the
 //!   machine's name, so it is always clear which server this is.
 //!
@@ -28,7 +28,6 @@
 //!
 //! Configuration (in the layout, all optional):
 //!   host_label       "my-server"         badge text; no badge when empty
-//!   needs_you_label  "need you"
 //!   failed_label     "failed"
 //!   close_label      "✕ close"           a tab waiting for the click that closes it
 //!   working_label    "working"           added to it when one of its agents is busy
@@ -225,7 +224,6 @@ fn tab_marker(tab: &TabInfo) -> Option<(&'static str, Rgb)> {
 #[derive(Default)]
 struct TopBar {
     host_label: String,
-    needs_you_label: String,
     failed_label: String,
     close_label: String,
     working_label: String,
@@ -280,7 +278,6 @@ impl ZellijPlugin for TopBar {
         };
         self.configuration = [
             "host_label",
-            "needs_you_label",
             "failed_label",
             "close_label",
             "working_label",
@@ -290,7 +287,6 @@ impl ZellijPlugin for TopBar {
         .filter_map(|key| Some((key.to_string(), configuration.get(*key)?.clone())))
         .collect();
         self.host_label = get("host_label", "");
-        self.needs_you_label = get("needs_you_label", "need you");
         self.failed_label = get("failed_label", "failed");
         self.close_label = get("close_label", "✕ close");
         self.working_label = get("working_label", "working");
@@ -901,28 +897,27 @@ impl TopBar {
         ));
     }
 
-    /// "● 1 need you  ✗ 1 failed", counting agents in every session; empty when none.
+    /// "✗ 1 failed", counting agents in every session; empty when none. (How many agents need
+    /// the user is a pill by the "agents" title of the sidebar, not here.)
     fn counts(&self) -> Line {
-        let (mut needs_you, mut failed) = (0, 0);
-        for item in &self.global.items {
-            if item.item.attention.source != Some(AttentionSource::ProgramStatus) {
-                continue;
-            }
-            match item.item.attention.status {
-                AttentionStatus::NeedsYou => needs_you += 1,
-                AttentionStatus::Failed => failed += 1,
-                _ => {}
-            }
-        }
+        let failed = self
+            .global
+            .items
+            .iter()
+            .filter(|item| {
+                item.item.attention.source == Some(AttentionSource::ProgramStatus)
+                    && item.item.attention.status == AttentionStatus::Failed
+            })
+            .count();
         let mut line = Line::default();
-        for (count, icon, label, colour) in [
-            (needs_you, "●", &self.needs_you_label, PEACH),
-            (failed, "✗", &self.failed_label, RED),
-        ] {
-            if count > 0 {
-                line.push(&format!("{icon} {count} {label}"), Some(colour), None, true);
-                line.space(2);
-            }
+        if failed > 0 {
+            line.push(
+                &format!("✗ {failed} {}", self.failed_label),
+                Some(RED),
+                None,
+                true,
+            );
+            line.space(2);
         }
         line
     }

@@ -512,7 +512,30 @@ impl ZellijPlugin for Sidebar {
             width,
         ));
         targets.push(Target::Nothing);
-        lines.push(title("agents"));
+        // The title, and at its right a pill with how many agents wait for the user, in the
+        // colour of the needs-you state; no pill when none does.
+        let waiting = if self.permitted {
+            self.rows
+                .iter()
+                .filter(|a| a.state == State::NeedsYou)
+                .count()
+        } else {
+            0
+        };
+        if waiting > 0 {
+            let pill = format!(" {waiting} ");
+            lines.push((
+                format!(
+                    " {}agents{RESET} {}{}{BOLD}{pill}{RESET}",
+                    fg(DIM),
+                    bg(state_colour(State::NeedsYou)),
+                    fg(BADGE_FG),
+                ),
+                1 + "agents".len() + 1 + text_width(&pill),
+            ));
+        } else {
+            lines.push(title("agents"));
+        }
         targets.push(Target::Nothing);
         if !self.permitted {
             lines.push((format!(" {}waiting for permission{RESET}", fg(DIM)), 23));

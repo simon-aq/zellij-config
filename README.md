@@ -104,7 +104,7 @@ Options, set on the plugin in a layout (all optional):
 ## The top bar
 
 ```text
-  api    billing ▾2    docs              ● 1 need you   work   my-server
+  api    billing ▾2    docs              ✗ 1 failed   work   my-server
 ```
 
 - the tabs as flat blocks, the current one highlighted; a tab whose agent needs you or
@@ -116,10 +116,10 @@ Options, set on the plugin in a layout (all optional):
 - right-click a tab to close it: it turns red for three seconds, and a click then ends each
   Claude Code in it the way `/exit` does (its SessionEnd hooks run), waits up to 30 s, and
   closes the tab
-- on the right: how many agents need you or failed in every session, the input mode while
+- on the right: how many agents failed in every session, the input mode while
   it is not locked, the session, and a badge naming the machine
 
-Options: `host_label`, `needs_you_label`, `failed_label`, `close_label`, `working_label`,
+Options: `host_label`, `failed_label`, `close_label`, `working_label`,
 `closing_label` (see the top of `plugins/top-bar/src/main.rs`).
 
 ## Tasks

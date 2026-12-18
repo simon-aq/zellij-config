@@ -1231,10 +1231,7 @@ mod tests {
 
     #[test]
     fn a_new_tab_gets_the_same_frame_and_an_empty_terminal() {
-        let bar = kdl_plugin(
-            "file:/p/top-bar.wasm",
-            &[("needs_you_label", "te necesita")],
-        );
+        let bar = kdl_plugin("file:/p/top-bar.wasm", &[("failed_label", "falló")]);
         let layout = new_tab_layout(BASH_TAB, &bar, 2);
         assert!(
             layout.contains("pane size=2 borderless=true {"),
@@ -1243,7 +1240,7 @@ mod tests {
         assert!(layout.contains("cwd \"/home/me/projects\""));
         assert!(layout.contains("pane size=36 borderless=true {"));
         assert!(layout.contains("agents-sidebar.wasm"));
-        assert!(layout.contains("needs_you_label \"te necesita\""));
+        assert!(layout.contains("failed_label \"falló\""));
         assert!(
             !layout.contains("claude"),
             "the tab's own panes are not copied"
