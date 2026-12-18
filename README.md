@@ -77,8 +77,10 @@ From the top: the spaces, each with its agents under it, then Claude's usage and
   is exact and later days need the history `claude-usage --summary` keeps in
   `~/.claude/cache/usage-history.jsonl` (`~` after the day marks a day whose start was not
   recorded). The limit's percentage is a whole number: one point is 7% of the day's share
-- **usage breakdown**: under the limits, where this week's usage went since the seven-day limit
-  last reset, one row each: every Claude model with its version (`opus 5.5`), then `subagents` (the helpers a
+- **usage breakdown**: where this week's usage went since the seven-day limit last reset, in a
+  popup that opens beside the sidebar when the mouse moves over the `claude`, `5h`, `7d`, `1d` or
+  credits rows (or clicks one), and closes itself two seconds after the mouse last touched it or
+  those rows (a terminal gives no "mouse left" event, so a resting mouse counts as gone). One row each: every Claude model with its version (`opus 5.5`), then `subagents` (the helpers a
   session launches) and `auto jobs` (headless `claude -p` runs); both overlap the models. Name, share (in the column of the limits' shares above; amber from
   half), and at the right what it read (`IN`, yellow, cache included: it is almost all of it)
   and wrote (`OUT`, green), the two words once in a header row. Made by `claude-usage --summary` from the local

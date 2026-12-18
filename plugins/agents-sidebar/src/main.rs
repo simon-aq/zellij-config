@@ -18,9 +18,12 @@
 //!   limits to statusline scripts on subscription plans). Under them, the paid usage credits
 //!   ("extra usage") spent this month against their limit (`€13,72/€20`), from a file a
 //!   fetcher writes from Claude's usage endpoint, left out while that file is missing or more
-//!   than six hours old. Under them, where this week's usage went, one row each (every Claude
-//!   model, then subagents and headless runs): share and tokens read and written (IN and OUT), from `claude-usage --summary`, refreshed at
-//!   most every five minutes, left out once an hour old. The section is left out with none.
+//!   than six hours old. Hovering or clicking those rows opens a popup (a floating pane of this
+//!   plugin, role "usage-popup") with where this week's usage went, one row each (every Claude
+//!   model, then subagents and headless runs): share and tokens read and written (IN and OUT),
+//!   from `claude-usage --summary`, refreshed at most every five minutes, left out once an hour
+//!   old. The popup closes two seconds after the mouse last touched it or the rows. The section
+//!   is left out with none.
 //! - under it, the machine: cpu (the one-minute load against the CPUs), ram (MemAvailable
 //!   counts as free), swap and the root disk, as the same ten blocks, with the figures; and,
 //!   by the title, "slow N%" while every task keeps waiting on memory or the disk (PSI
@@ -92,6 +95,17 @@ const STALL_ALARM: f64 = 20.0;
 const LABEL_COLS: usize = 4;
 /// How early a timer may fire and still find a read due.
 const READ_SLACK_MS: u64 = 500;
+/// The usage popup: its width, how long it stays once the mouse is gone, how often it checks,
+/// and the least time between two openings (the new pane is not in the panes right away).
+const POPUP_COLS: usize = 35;
+const POPUP_LINGER_MS: u64 = 2000;
+const POPUP_TICK_SECS: f64 = 0.25;
+const POPUP_OPEN_GAP_MS: u64 = 1000;
+
+/// Rows of the popup's table: the header, up to four models, subagents and headless runs.
+fn popup_height(breakdown: &Breakdown) -> usize {
+    1 + breakdown.models.len().min(4) + 2
+}
 /// The line between the sidebar and the terminals, like herdr's.
 const EDGE: &str = "│";
 const EDGE_COLOUR: (u8, u8, u8) = (69, 71, 90);
@@ -348,6 +362,18 @@ struct Sidebar {
     /// The child tasks zj-task recorded, read with the machine's load: in other sessions they
     /// are the only way to tell a child from its tab's agent.
     children: Vec<ChildRecord>,
+    /// The sidebar's own plugin URL, which a popup is opened from.
+    url: Option<String>,
+    /// The usage file's text as last read, handed to the popup when it opens.
+    breakdown_raw: String,
+    /// When the popup was last asked to open, so one hover opens one popup.
+    popup_asked_ms: u64,
+    /// This instance is the usage popup (configuration role "usage-popup"), not a sidebar.
+    popup: bool,
+    /// The popup: when the mouse last touched it or the usage rows (milliseconds).
+    alive_ms: u64,
+    /// The popup's table, as handed over when it opened.
+    popup_table: Option<Breakdown>,
 }
 
 /// What a click on a line of the sidebar does.
@@ -357,12 +383,31 @@ enum Target {
     Nothing,
     Session(String),
     Agent(usize),
+    /// The usage rows: hovering or clicking them opens the table of where the week went.
+    Usage,
 }
 
 register_plugin!(Sidebar);
 
 impl ZellijPlugin for Sidebar {
     fn load(&mut self, configuration: BTreeMap<String, String>) {
+        if configuration.get("role").map(String::as_str) == Some("usage-popup") {
+            // The table of where the week went, opened by the sidebar over the terminals: it
+            // is handed its figures, reads nothing, and closes itself when the mouse leaves.
+            self.popup = true;
+            self.popup_table = configuration
+                .get("breakdown")
+                .and_then(|json| parse_breakdown(json));
+            self.alive_ms = now_ms();
+            request_permission(&[PermissionType::ChangeApplicationState]);
+            subscribe(&[
+                EventType::PermissionRequestResult,
+                EventType::Timer,
+                EventType::Mouse,
+            ]);
+            set_timeout(POPUP_TICK_SECS);
+            return;
+        }
         self.host_label = configuration.get("host_label").cloned().unwrap_or_default();
         self.now_label = configuration
             .get("now_label")
@@ -397,6 +442,9 @@ impl ZellijPlugin for Sidebar {
             PermissionType::ReadApplicationState,
             PermissionType::ChangeApplicationState,
             PermissionType::RunCommands,
+            // The usage popup: opening it, and telling it the mouse is still on the rows.
+            PermissionType::OpenTerminalsOrPlugins,
+            PermissionType::MessageAndLaunchOtherPlugins,
         ]);
         subscribe(&[
             EventType::PermissionRequestResult,
@@ -412,7 +460,18 @@ impl ZellijPlugin for Sidebar {
         set_selectable(true);
     }
 
+    fn pipe(&mut self, message: PipeMessage) -> bool {
+        // The sidebar says the mouse is still on the usage rows.
+        if self.popup && message.name == "keepalive" {
+            self.alive_ms = now_ms();
+        }
+        false
+    }
+
     fn update(&mut self, event: Event) -> bool {
+        if self.popup {
+            return self.popup_update(event);
+        }
         match event {
             Event::PermissionRequestResult(status) => {
                 self.permitted = status == PermissionStatus::Granted;
@@ -455,6 +514,15 @@ impl ZellijPlugin for Sidebar {
                     .iter()
                     .find(|(_, panes)| panes.iter().any(|p| p.is_plugin && p.id == me))
                     .map(|(position, _)| *position);
+                if let Some(url) = panes
+                    .panes
+                    .values()
+                    .flatten()
+                    .find(|p| p.is_plugin && p.id == me)
+                    .and_then(|p| p.plugin_url.clone())
+                {
+                    self.url = Some(url);
+                }
                 let focus_changed = focused != self.focused;
                 self.focused = focused;
                 self.panes = panes;
@@ -489,7 +557,9 @@ impl ZellijPlugin for Sidebar {
                 changed
             }
             Event::RunCommandResult(_, stdout, _, context) if context.contains_key("breakdown") => {
-                let breakdown = parse_breakdown(&String::from_utf8_lossy(&stdout));
+                let text = String::from_utf8_lossy(&stdout).into_owned();
+                let breakdown = parse_breakdown(&text);
+                self.breakdown_raw = text;
                 let changed = breakdown != self.breakdown;
                 self.breakdown = breakdown;
                 changed
@@ -526,9 +596,17 @@ impl ZellijPlugin for Sidebar {
                         self.selected = index;
                         self.jump();
                     }
+                    // Click as well as hover, for a terminal that sends no mouse motion.
+                    Some(Target::Usage) => self.show_usage_popup(line.max(0) as usize),
                     _ => {}
                 }
                 true
+            }
+            Event::Mouse(Mouse::Hover(line, _)) => {
+                if matches!(self.targets.get(line.max(0) as usize), Some(Target::Usage)) {
+                    self.show_usage_popup(line.max(0) as usize);
+                }
+                false
             }
             Event::Mouse(Mouse::ScrollDown(_)) => self.move_selection(1),
             Event::Mouse(Mouse::ScrollUp(_)) => self.move_selection(-1),
@@ -537,6 +615,10 @@ impl ZellijPlugin for Sidebar {
     }
 
     fn render(&mut self, rows: usize, cols: usize) {
+        if self.popup {
+            self.popup_render(rows, cols);
+            return;
+        }
         self.rows = self.ordered_agents();
         if self.selected >= self.rows.len() {
             self.selected = self.rows.len().saturating_sub(1);
@@ -738,14 +820,20 @@ impl ZellijPlugin for Sidebar {
         }
         // Claude's usage and the machine at the bottom, always in view: the agents above give
         // way to them.
-        let usage = self.bottom_lines(width);
+        let (usage, usage_rows) = self.bottom_lines(width);
         if !usage.is_empty() && rows > usage.len() {
             let room = rows - usage.len();
             lines.truncate(room);
             targets.truncate(room);
             lines.resize(room, (String::new(), 0));
             targets.resize(room, Target::Nothing);
-            targets.extend(usage.iter().map(|_| Target::Nothing));
+            targets.extend((0..usage.len()).map(|i| {
+                if usage_rows.contains(&i) {
+                    Target::Usage
+                } else {
+                    Target::Nothing
+                }
+            }));
             lines.extend(usage);
         }
         self.targets = targets;
@@ -858,14 +946,16 @@ cat "$f" 2>/dev/null"#;
 
     /// The bottom of the sidebar: a rule, then Claude's usage and the machine, each a title
     /// right above its bars and a blank line after them. Empty while neither has been read.
-    fn bottom_lines(&self, width: usize) -> Vec<(String, usize)> {
+    fn bottom_lines(&self, width: usize) -> (Vec<(String, usize)>, std::ops::Range<usize>) {
         let mut lines = vec![];
+        let mut usage_rows = 0..0;
         let now = (now_ms() / 1000) as i64;
         let extra = self
             .extra
             .as_ref()
             .filter(|extra| now - extra.at < EXTRA_STALE_SECS);
         if self.usage.is_some() || extra.is_some() {
+            let usage_start = lines.len();
             lines.push(section_title(&self.usage_title, None, width));
             let usage = self.usage.unwrap_or_default();
             for (label, limit) in [("5h", usage.five_hour), ("7d", usage.seven_day)] {
@@ -910,15 +1000,9 @@ cat "$f" 2>/dev/null"#;
                     width,
                 ));
             }
-            if let Some(breakdown) = self
-                .breakdown
-                .as_ref()
-                .filter(|b| now - b.at < BREAKDOWN_STALE_SECS)
-            {
-                // A blank row apart from the bars above, so the table does not crowd them.
-                lines.push((String::new(), 0));
-                lines.extend(breakdown_lines(breakdown, width));
-            }
+            // The table of where the week went is not drawn here: it opens as a popup beside
+            // these rows (hover or click).
+            usage_rows = usage_start..lines.len();
             lines.push((String::new(), 0));
         }
         let openrouter = self
@@ -959,8 +1043,127 @@ cat "$f" 2>/dev/null"#;
         if !lines.is_empty() {
             let rule = format!("{}{}{RESET}", fg(EDGE_COLOUR), "─".repeat(width));
             lines.insert(0, (rule, width));
+            // The rule went in above everything.
+            usage_rows = usage_rows.start + 1..usage_rows.end + 1;
         }
-        lines
+        (lines, usage_rows)
+    }
+
+    /// The popup: what the mouse on the usage rows keeps alive, or opens. With one open (a
+    /// floating pane of this plugin in the tab) it is told the mouse is still here; without,
+    /// it opens beside the sidebar, its bottom level with the row, and the terminal that had
+    /// the focus gets it back.
+    fn show_usage_popup(&mut self, line: usize) {
+        let (Some(url), Some(position), Some(me)) = (self.url.clone(), self.my_tab, self.plugin_id)
+        else {
+            return;
+        };
+        let Some(panes) = self.panes.panes.get(&position) else {
+            return;
+        };
+        if let Some(popup) = panes.iter().find(|p| {
+            p.is_plugin
+                && p.is_floating
+                && p.id != me
+                && p.plugin_url.as_deref() == Some(url.as_str())
+        }) {
+            pipe_message_to_plugin(
+                MessageToPlugin::new("keepalive").with_destination_plugin_id(popup.id),
+            );
+            return;
+        }
+        // A popup asked for a moment ago is not in the panes yet: one per hover.
+        if now_ms().saturating_sub(self.popup_asked_ms) < POPUP_OPEN_GAP_MS {
+            return;
+        }
+        // With the tab's floating panes hidden, opening one would show them all: not for this.
+        let Some(tab) = self.tabs.iter().find(|t| t.position == position) else {
+            return;
+        };
+        if !tab.are_floating_panes_visible && panes.iter().any(|p| p.is_floating) {
+            return;
+        }
+        let now = (now_ms() / 1000) as i64;
+        let Some(table) = self
+            .breakdown
+            .as_ref()
+            .filter(|b| now - b.at < BREAKDOWN_STALE_SECS)
+        else {
+            return;
+        };
+        let Some(mine) = panes.iter().find(|p| p.is_plugin && p.id == me) else {
+            return;
+        };
+        let height = popup_height(table);
+        let x = mine.pane_x + mine.pane_columns;
+        let y = (mine.pane_content_y + line + 1)
+            .saturating_sub(height)
+            .max(mine.pane_content_y);
+        let Some(coordinates) = FloatingPaneCoordinates::new(
+            Some(x.to_string()),
+            Some(y.to_string()),
+            Some(POPUP_COLS.to_string()),
+            Some(height.to_string()),
+            Some(true),
+            Some(true),
+        ) else {
+            return;
+        };
+        let focused = panes
+            .iter()
+            .find(|p| !p.is_plugin && p.is_focused)
+            .map(|p| p.id);
+        self.popup_asked_ms = now_ms();
+        let configuration = BTreeMap::from([
+            ("role".to_owned(), "usage-popup".to_owned()),
+            ("breakdown".to_owned(), self.breakdown_raw.clone()),
+        ]);
+        open_plugin_pane_floating(&url, configuration, Some(coordinates), BTreeMap::new());
+        if let Some(terminal) = focused {
+            focus_terminal_pane(terminal, true, false);
+        }
+    }
+
+    /// The popup's events: it is handed everything it shows, so it only watches the mouse and
+    /// closes itself once nothing has touched it, or the usage rows, for POPUP_LINGER_MS.
+    fn popup_update(&mut self, event: Event) -> bool {
+        match event {
+            Event::PermissionRequestResult(PermissionStatus::Granted) => {
+                set_selectable(false);
+                false
+            }
+            Event::Mouse(_) => {
+                self.alive_ms = now_ms();
+                false
+            }
+            Event::Timer(_) => {
+                if now_ms().saturating_sub(self.alive_ms) >= POPUP_LINGER_MS {
+                    close_self();
+                } else {
+                    set_timeout(POPUP_TICK_SECS);
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn popup_render(&self, rows: usize, cols: usize) {
+        let lines = self
+            .popup_table
+            .as_ref()
+            .map(|table| breakdown_lines(table, cols))
+            .unwrap_or_default();
+        for i in 0..rows {
+            let (text, used) = lines
+                .get(i)
+                .map(|(t, w)| (t.as_str(), *w))
+                .unwrap_or(("", 0));
+            print!("{text}{}", " ".repeat(cols.saturating_sub(used)));
+            if i + 1 < rows {
+                println!();
+            }
+        }
     }
 
     /// Every agent in the order the tree draws them, so a row's index is its place here.
