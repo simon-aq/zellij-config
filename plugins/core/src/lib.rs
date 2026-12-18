@@ -637,6 +637,37 @@ pub fn parse_extra_usage(json: &str) -> Option<ExtraUsage> {
     })
 }
 
+/// Where this week's Claude usage went, as `claude-usage --summary` writes it: the share of each
+/// Claude model, and of subagents and headless `claude -p` runs, in percent, with when it was made.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Breakdown {
+    pub at: i64,
+    /// Models from the biggest share down, by family: ("opus", 63.8).
+    pub models: Vec<(String, f64)>,
+    pub subagent: f64,
+    pub headless: f64,
+}
+
+/// Reads the file: `{"at": 1797586234, "models": [{"name": "opus", "share": 63.8}, …],
+/// "subagent": 31.6, "headless": 8.0}`. None for anything else, or with no model listed.
+pub fn parse_breakdown(json: &str) -> Option<Breakdown> {
+    let value: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
+    let models: Vec<(String, f64)> = value["models"]
+        .as_array()?
+        .iter()
+        .filter_map(|m| Some((m["name"].as_str()?.to_owned(), m["share"].as_f64()?)))
+        .collect();
+    if models.is_empty() {
+        return None;
+    }
+    Some(Breakdown {
+        at: value["at"].as_i64().unwrap_or(0),
+        models,
+        subagent: value["subagent"].as_f64().unwrap_or(0.0),
+        headless: value["headless"].as_f64().unwrap_or(0.0),
+    })
+}
+
 /// The pay-as-you-go balance of an OpenRouter account, as a fetcher saved it from OpenRouter's
 /// credits endpoint, with when it saved it. Amounts in US cents.
 #[derive(Clone, Debug, PartialEq)]
@@ -1376,6 +1407,20 @@ mod tests {
         let off = json.replace(r#""is_enabled":true"#, r#""is_enabled":false"#);
         assert_eq!(parse_extra_usage(&off), None);
         assert_eq!(parse_extra_usage(""), None);
+    }
+
+    #[test]
+    fn the_breakdown_reads_what_claude_usage_writes() {
+        let json = r#"{"at":1797586234,"from":1797573600,"headless":8.0,"models":[{"name":"opus","share":63.8},{"name":"sonnet","share":35.3}],"subagent":31.6}"#;
+        let b = parse_breakdown(json).unwrap();
+        assert_eq!(
+            b.models,
+            vec![("opus".to_owned(), 63.8), ("sonnet".to_owned(), 35.3)]
+        );
+        assert_eq!((b.subagent, b.headless, b.at), (31.6, 8.0, 1797586234));
+        // Nothing to show without a model, or without a file.
+        assert_eq!(parse_breakdown(r#"{"at":1,"models":[]}"#), None);
+        assert_eq!(parse_breakdown(""), None);
     }
 
     #[test]

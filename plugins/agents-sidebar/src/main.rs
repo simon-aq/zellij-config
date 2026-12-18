@@ -2,15 +2,15 @@
 //! each needs from you, like herdr's sidebar.
 //!
 //! - spaces: one row per Zellij session (a workspace), the current one highlighted, with the
-//!   most urgent state of its agents; click one to switch to it.
-//! - agents, from the middle down: a tree with one branch per session (the most urgent first)
-//!   and under it one row per agent: a state icon (a spinner while it works), the tab, and how
+//!   most urgent state of its agents; click one to switch to it. By the title, a pill with how
+//!   many agents wait for the user, across every session.
+//! - under each space, its agents as a tree, one row per agent: a state icon (a spinner while it works), the tab, and how
 //!   long ago it last changed, right-aligned. A tab's child tasks (agents floating over it, as
 //!   `zj-task --child` opens them) hang one level further in, under the tab's own agent, each
 //!   by its own name (in other sessions, where Zellij does not say what floats, the children
 //!   are the ones zj-task recorded in ~/.cache/zellij-config/children/). Click a row, or focus
 //!   the sidebar and press Enter, to jump to that agent, in whatever session it runs; click a
-//!   session to switch.
+//!   space to switch.
 //! - at the bottom, Claude's usage limits: the five-hour window and the week, each as ten
 //!   blocks of 10% (green, then amber, then red), the share used and when it resets: how long
 //!   until then for the five hours (`2h 05m`), the local day and hour for the week. Read every
@@ -18,7 +18,9 @@
 //!   limits to statusline scripts on subscription plans). Under them, the paid usage credits
 //!   ("extra usage") spent this month against their limit (`€13,72/€20`), from a file a
 //!   fetcher writes from Claude's usage endpoint, left out while that file is missing or more
-//!   than six hours old. The section is left out with neither.
+//!   than six hours old. Under them, where this week's usage went (the share of each Claude
+//!   model, then of subagents and headless runs), from `claude-usage --summary`, refreshed at
+//!   most every five minutes, left out once an hour old. The section is left out with none.
 //! - under it, the machine: cpu (the one-minute load against the CPUs), ram (MemAvailable
 //!   counts as free), swap and the root disk, as the same ten blocks, with the figures; and,
 //!   by the title, "slow N%" while every task keeps waiting on memory or the disk (PSI
@@ -46,11 +48,11 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agents_core::{
-    age, age_columns, clean_title, filled_blocks, group_by_session, layout_child,
+    age, age_columns, clean_title, filled_blocks, group_by_session, layout_child, parse_breakdown,
     parse_child_records, parse_extra_usage, parse_openrouter, parse_system, parse_usage,
     parse_utc_offset, reset_label, sort, status_note, system_meters, tab_name_from_title,
-    text_width, time_left, truncate, Agent, ChildRecord, ExtraUsage, OpenRouterCredits, State,
-    System, Usage, SPINNER, SYSTEM_SCRIPT,
+    text_width, time_left, truncate, Agent, Breakdown, ChildRecord, ExtraUsage, OpenRouterCredits,
+    State, System, Usage, SPINNER, SYSTEM_SCRIPT,
 };
 use zellij_tile::prelude::*;
 
@@ -77,6 +79,8 @@ const UNUSED: (u8, u8, u8) = (69, 71, 90);
 const RESET_TIME: (u8, u8, u8) = (186, 194, 222);
 /// Seconds between reads of the usage file.
 const USAGE_SECS: u64 = 20;
+/// Age after which the usage breakdown is too old to show: nothing has refreshed it.
+const BREAKDOWN_STALE_SECS: i64 = 3600;
 /// Age after which the credits file is too old to show: its fetcher has stopped.
 const EXTRA_STALE_SECS: i64 = 6 * 3600;
 /// Seconds between reads of the machine's load, and the idle redraw of the sidebar in view.
@@ -170,6 +174,40 @@ fn counter_line(left: Option<(&str, (u8, u8, u8))>, spent: &str, width: usize) -
     )
 }
 
+/// Two lines under the limits: the share of each Claude model this week (the heaviest in amber
+/// from half on, since the model is the lever), then of subagents and headless `claude -p` runs.
+fn breakdown_lines(breakdown: &Breakdown, width: usize) -> Vec<(String, usize)> {
+    let line = |items: Vec<(String, f64)>| {
+        let (mut text, mut cols) = (String::new(), 0);
+        for (label, share) in items {
+            let value = format!("{share:.0}%");
+            let item_cols = 1 + text_width(&label) + 1 + text_width(&value) + 1;
+            if cols + item_cols > width {
+                break;
+            }
+            let colour = if share >= 50.0 { AMBER } else { TAB };
+            text.push_str(&format!(
+                " {}{label}{RESET} {}{BOLD}{value}{RESET}",
+                fg(DIM),
+                fg(colour)
+            ));
+            cols += item_cols;
+        }
+        (text, cols)
+    };
+    let models = breakdown
+        .models
+        .iter()
+        .take(3)
+        .map(|(name, share)| (name.clone(), *share))
+        .collect();
+    let who = vec![
+        ("sub".to_owned(), breakdown.subagent),
+        ("jobs".to_owned(), breakdown.headless),
+    ];
+    vec![line(models), line(who)]
+}
+
 /// The colour of what is left to spend, in minor units: red under `alarm`, amber under twice it.
 fn left_colour(left: Option<i64>, alarm: i64) -> (u8, u8, u8) {
     match left {
@@ -235,6 +273,8 @@ struct Sidebar {
     /// The paid usage credits as last read.
     extra: Option<ExtraUsage>,
     extra_file: String,
+    /// Where this week's Claude usage went, as last read.
+    breakdown: Option<Breakdown>,
     /// The OpenRouter balance as last read.
     openrouter: Option<OpenRouterCredits>,
     openrouter_file: String,
@@ -389,6 +429,12 @@ impl ZellijPlugin for Sidebar {
                 self.extra = extra;
                 changed
             }
+            Event::RunCommandResult(_, stdout, _, context) if context.contains_key("breakdown") => {
+                let breakdown = parse_breakdown(&String::from_utf8_lossy(&stdout));
+                let changed = breakdown != self.breakdown;
+                self.breakdown = breakdown;
+                changed
+            }
             Event::RunCommandResult(_, stdout, _, context)
                 if context.contains_key("openrouter") =>
             {
@@ -455,18 +501,69 @@ impl ZellijPlugin for Sidebar {
         lines.push((String::new(), 0));
         targets.resize(lines.len(), Target::Nothing);
 
-        // Spaces: the sessions, each with the most urgent state among its agents.
-        let mut sessions: Vec<(&str, bool)> = self
+        // Spaces: the sessions, each with the most urgent state among its agents and, right under
+        // it, that session's agents as a tree. At the right of the title, a pill with how many
+        // agents wait for the user, in the colour of the needs-you state; none when none waits.
+        let mut spaces: Vec<(String, bool)> = self
             .global
             .sessions
             .iter()
-            .map(|s| (s.name.as_str(), s.is_current))
+            .map(|s| (s.name.clone(), s.is_current))
             .collect();
-        sessions.sort();
-        if self.permitted && !sessions.is_empty() {
+        spaces.sort();
+        let groups = if self.permitted {
+            group_by_session(&self.rows)
+        } else {
+            vec![]
+        };
+        // A session with agents that the list lacks still shows, after the others.
+        for (session, _) in &groups {
+            if !spaces.iter().any(|(name, _)| name == session) {
+                spaces.push((session.clone(), false));
+            }
+        }
+        let waiting = if self.permitted {
+            self.rows
+                .iter()
+                .filter(|a| a.state == State::NeedsYou)
+                .count()
+        } else {
+            0
+        };
+        if waiting > 0 {
+            let pill = format!(" {waiting} ");
+            lines.push((
+                format!(
+                    " {}spaces{RESET} {}{}{BOLD}{pill}{RESET}",
+                    fg(DIM),
+                    bg(state_colour(State::NeedsYou)),
+                    fg(BADGE_FG),
+                ),
+                1 + "spaces".len() + 1 + text_width(&pill),
+            ));
+        } else {
             lines.push(title("spaces"));
+        }
+        targets.push(Target::Nothing);
+        if !self.permitted {
+            lines.push((format!(" {}waiting for permission{RESET}", fg(DIM)), 23));
             targets.push(Target::Nothing);
-            for (name, current) in sessions {
+        }
+
+        let now = now_ms();
+        let age_cols = age_columns(&self.now_label);
+        // The agent of the tab on screen is highlighted, like the current space.
+        let active_tab = self.tabs.iter().find(|t| t.active).map(|t| t.position);
+        // Where each session's agents start in `self.rows`: the tree's order, not the list's.
+        let mut starts: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut next_start = 0;
+        for (session, members) in &groups {
+            starts.insert(session.as_str(), next_start);
+            next_start += members.len();
+        }
+        if self.permitted {
+            for (name, current) in &spaces {
+                let (name, current) = (name.as_str(), *current);
                 let state = self
                     .rows
                     .iter()
@@ -496,111 +593,48 @@ impl ZellijPlugin for Sidebar {
                     width,
                 ));
                 targets.push(Target::Session(name.to_owned()));
-            }
-            lines.push((String::new(), 0));
-            targets.push(Target::Nothing);
-        }
-
-        // Agents from the middle down, like herdr: a rule, the title, then a tree with one
-        // branch per session, so the session name is written once.
-        while lines.len() + 1 < rows / 2 {
-            lines.push((String::new(), 0));
-            targets.push(Target::Nothing);
-        }
-        lines.push((
-            format!("{}{}{RESET}", fg(EDGE_COLOUR), "─".repeat(width)),
-            width,
-        ));
-        targets.push(Target::Nothing);
-        // The title, and at its right a pill with how many agents wait for the user, in the
-        // colour of the needs-you state; no pill when none does.
-        let waiting = if self.permitted {
-            self.rows
-                .iter()
-                .filter(|a| a.state == State::NeedsYou)
-                .count()
-        } else {
-            0
-        };
-        if waiting > 0 {
-            let pill = format!(" {waiting} ");
-            lines.push((
-                format!(
-                    " {}agents{RESET} {}{}{BOLD}{pill}{RESET}",
-                    fg(DIM),
-                    bg(state_colour(State::NeedsYou)),
-                    fg(BADGE_FG),
-                ),
-                1 + "agents".len() + 1 + text_width(&pill),
-            ));
-        } else {
-            lines.push(title("agents"));
-        }
-        targets.push(Target::Nothing);
-        if !self.permitted {
-            lines.push((format!(" {}waiting for permission{RESET}", fg(DIM)), 23));
-            targets.push(Target::Nothing);
-        } else if self.rows.is_empty() {
-            lines.push((format!(" {}no agents yet{RESET}", fg(DIM)), 14));
-            targets.push(Target::Nothing);
-        }
-
-        let now = now_ms();
-        let age_cols = age_columns(&self.now_label);
-        let groups = if self.permitted {
-            group_by_session(&self.rows)
-        } else {
-            vec![]
-        };
-        // The agent of the tab on screen is highlighted, like the current session above.
-        let active_tab = self.tabs.iter().find(|t| t.active).map(|t| t.position);
-        let mut index = 0;
-        for (session, members) in &groups {
-            let name = truncate(session, width.saturating_sub(2));
-            lines.push((
-                format!(" {}{BOLD}{name}{RESET}", fg(SESSION)),
-                1 + text_width(&name),
-            ));
-            targets.push(Target::Session(session.clone()));
-            for (k, member) in members.iter().enumerate() {
-                let agent = &member.agent;
-                // The last row at its own level gets the corner; a child task also continues
-                // its parent's line, unless its parent is the last of the session.
-                let rest = &members[k + 1..];
-                let last = if member.child {
-                    !rest.first().is_some_and(|r| r.child)
-                } else {
-                    !rest.iter().any(|r| !r.child)
+                let Some((_, members)) = groups.iter().find(|(session, _)| session == name) else {
+                    continue;
                 };
-                let corner = if last { "└─" } else { "├─" };
-                let branch = if member.child {
-                    let parent_last = !rest.iter().any(|r| !r.child);
-                    format!("{}  {corner}", if parent_last { " " } else { "│" })
-                } else {
-                    corner.to_owned()
-                };
-                let row = layout_child(
-                    member.label(),
-                    &age(now, agent.changed_ms, &self.now_label),
-                    age_cols,
-                    width,
-                    member.child,
-                );
-                let icon = if agent.state == State::Working {
-                    SPINNER[self.frame]
-                } else {
-                    agent.state.icon()
-                };
-                let on_screen = agent.is_current_session
-                    && agent.tab_position.is_some()
-                    && agent.tab_position == active_tab;
-                let background = if on_screen || (self.focused && index == self.selected) {
-                    bg(SELECTED_BG)
-                } else {
-                    String::new()
-                };
-                // Every segment re-applies the background, because RESET clears it.
-                lines.push((
+                for (index, (k, member)) in (starts[name]..).zip(members.iter().enumerate()) {
+                    let agent = &member.agent;
+                    // The last row at its own level gets the corner; a child task also continues
+                    // its parent's line, unless its parent is the last of the session.
+                    let rest = &members[k + 1..];
+                    let last = if member.child {
+                        !rest.first().is_some_and(|r| r.child)
+                    } else {
+                        !rest.iter().any(|r| !r.child)
+                    };
+                    let corner = if last { "└─" } else { "├─" };
+                    let branch = if member.child {
+                        let parent_last = !rest.iter().any(|r| !r.child);
+                        format!("{}  {corner}", if parent_last { " " } else { "│" })
+                    } else {
+                        corner.to_owned()
+                    };
+                    let row = layout_child(
+                        member.label(),
+                        &age(now, agent.changed_ms, &self.now_label),
+                        age_cols,
+                        width,
+                        member.child,
+                    );
+                    let icon = if agent.state == State::Working {
+                        SPINNER[self.frame]
+                    } else {
+                        agent.state.icon()
+                    };
+                    let on_screen = agent.is_current_session
+                        && agent.tab_position.is_some()
+                        && agent.tab_position == active_tab;
+                    let background = if on_screen || (self.focused && index == self.selected) {
+                        bg(SELECTED_BG)
+                    } else {
+                        String::new()
+                    };
+                    // Every segment re-applies the background, because RESET clears it.
+                    lines.push((
                     format!(
                         "{background} {}{branch}{RESET}{background} {}{BOLD}{icon}{RESET}{background} {}{BOLD}{}{RESET}{background}{}{}{BOLD}{}{RESET}{background} {RESET}",
                         fg(EDGE_COLOUR),
@@ -613,34 +647,34 @@ impl ZellijPlugin for Sidebar {
                     ),
                     row.width(),
                 ));
-                targets.push(Target::Agent(index));
-                // Under a child task, what it last said (waits on someone, or nothing left),
-                // dimmed, level with its name, the tree's lines carried down beside it.
-                if let Some(note) = agent.note.as_deref().filter(|_| member.is_task()) {
-                    let own_line = if last { " " } else { "│" };
-                    // Level with the name: under a parent, its line carried down too.
-                    let lead = if member.child {
-                        let parent_line = if rest.iter().any(|r| !r.child) {
-                            "│"
-                        } else {
-                            " "
-                        };
-                        format!(" {parent_line}  {own_line}    ")
-                    } else {
-                        format!(" {own_line}    ")
-                    };
-                    let note = truncate(note, width.saturating_sub(text_width(&lead) + 1));
-                    lines.push((
-                        format!(
-                            "{background}{}{lead}{RESET}{background}{}{note}{RESET}",
-                            fg(EDGE_COLOUR),
-                            fg(DIM),
-                        ),
-                        text_width(&lead) + text_width(&note),
-                    ));
                     targets.push(Target::Agent(index));
+                    // Under a child task, what it last said (waits on someone, or nothing left),
+                    // dimmed, level with its name, the tree's lines carried down beside it.
+                    if let Some(note) = agent.note.as_deref().filter(|_| member.is_task()) {
+                        let own_line = if last { " " } else { "│" };
+                        // Level with the name: under a parent, its line carried down too.
+                        let lead = if member.child {
+                            let parent_line = if rest.iter().any(|r| !r.child) {
+                                "│"
+                            } else {
+                                " "
+                            };
+                            format!(" {parent_line}  {own_line}    ")
+                        } else {
+                            format!(" {own_line}    ")
+                        };
+                        let note = truncate(note, width.saturating_sub(text_width(&lead) + 1));
+                        lines.push((
+                            format!(
+                                "{background}{}{lead}{RESET}{background}{}{note}{RESET}",
+                                fg(EDGE_COLOUR),
+                                fg(DIM),
+                            ),
+                            text_width(&lead) + text_width(&note),
+                        ));
+                        targets.push(Target::Agent(index));
+                    }
                 }
-                index += 1;
             }
         }
         // Claude's usage and the machine at the bottom, always in view: the agents above give
@@ -719,6 +753,17 @@ impl Sidebar {
             ],
             BTreeMap::from([("extra".to_owned(), String::new())]),
         );
+        // Where the week's usage went: `claude-usage` rewrites the file when it is five minutes
+        // old (one run at a time, whichever sidebar gets there first), then the file is read.
+        let script = r#"f="$HOME/.claude/cache/usage-breakdown.json"
+if [ -z "$(find "$f" -mmin -5 2>/dev/null)" ]; then
+  flock -n "$f.lock" "$HOME/.local/bin/claude-usage" --summary --out "$f" 2>/dev/null
+fi
+cat "$f" 2>/dev/null"#;
+        run_command(
+            &["sh", "-c", script],
+            BTreeMap::from([("breakdown".to_owned(), String::new())]),
+        );
         run_command(
             &[
                 "sh",
@@ -793,6 +838,13 @@ impl Sidebar {
                     &extra.spent_label(),
                     width,
                 ));
+            }
+            if let Some(breakdown) = self
+                .breakdown
+                .as_ref()
+                .filter(|b| now - b.at < BREAKDOWN_STALE_SECS)
+            {
+                lines.extend(breakdown_lines(breakdown, width));
             }
             lines.push((String::new(), 0));
         }

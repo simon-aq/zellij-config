@@ -37,32 +37,42 @@ Tests: `cargo test -p agents-core` (in `plugins/`) for the plugins' logic, and
 
 ## The agents sidebar
 
-From the top: the sessions, then the agents, then Claude's usage limits and the machine.
+From the top: the spaces, each with its agents under it, then Claude's usage and the machine.
 
 ```text
- spaces
+ spaces  2
  ● client
- ⠸ work
-
- ──────────────────────────────────
- agents
- client
  └─ ● billing                   12m
- work
+ ⠸ work
  ├─ ⠸ api                       now
  │  └─ ✓ api: migrations         2m
  │       tests pass, PR opened
  └─ ○ docs                       3h
+
+ ──────────────────────────────────
+ claude
+ 5h   ▮▮▮▯▯▯▯▯▯▯  32%  2h 05m
+ 7d   ▮▯▯▯▯▯▯▯▯▯   4%  Fri 07h
+ left €16,27            €44,21
+ opus 64%  sonnet 36%
+ sub 32%  jobs 8%
 ```
 
 - **spaces**: one row per Zellij session, the current one highlighted, with the most urgent
-  state of its agents; click one to switch to it
-- **agents**: a tree with one branch per session (the most urgent first) and one row per
-  agent: its state, its tab, and how long ago it last changed. `●` needs you, `✗` failed,
+  state of its agents; click one to switch to it. By the title, a peach pill counts the agents
+  that wait for you, across every session; no pill when none does
+- **agents**: under each space, a tree with one row per agent: its state, its tab, and how
+  long ago it last changed. `●` needs you, `✗` failed,
   a spinner while working, `✓` done, `○` idle. Click a row, or focus the sidebar (`Alt+←`)
   and press `Enter`, to jump to that agent in whatever session it runs
 - **child tasks** (agents `layouts/task.sh -p` opened floating over a tab) hang under the
   tab's own agent, each by its own name, with the last note it reported on the line below
+- **usage breakdown**: under the limits, two lines on where this week's usage went, since the
+  seven-day limit last reset: the share of each Claude model (amber from half), then of
+  subagents and of headless `claude -p` runs. Made by `claude-usage --summary` from the local
+  session logs (dotfiles `home/scripts/claude-usage`), rewritten at most every five minutes
+  into `~/.claude/cache/usage-breakdown.json`, left out once it is an hour old. The shares are a
+  relative weight, not your quota
 - **usage**: Claude's five-hour window and week, as ten blocks of 10% (green, amber, red),
   the share used, and the time left (`2h 05m`) or the day and hour of the reset. Read from
   a file a Claude Code statusline script writes (default `~/.claude/cache/rate-limits.json`).
