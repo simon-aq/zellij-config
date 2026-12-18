@@ -19,7 +19,7 @@
 //!   ("extra usage") spent this month against their limit (`€13,72/€20`), from a file a
 //!   fetcher writes from Claude's usage endpoint, left out while that file is missing or more
 //!   than six hours old. Under them, where this week's usage went, one row each (every Claude
-//!   model, then subagents and headless runs): share and tokens read and written, from `claude-usage --summary`, refreshed at
+//!   model, then subagents and headless runs): share and tokens read and written (IN and OUT), from `claude-usage --summary`, refreshed at
 //!   most every five minutes, left out once an hour old. The section is left out with none.
 //! - under it, the machine: cpu (the one-minute load against the CPUs), ram (MemAvailable
 //!   counts as free), swap and the root disk, as the same ten blocks, with the figures; and,
@@ -174,39 +174,51 @@ fn counter_line(left: Option<(&str, (u8, u8, u8))>, spent: &str, width: usize) -
     )
 }
 
-/// Under the limits, where this week's usage went, one row each: the Claude models, then
-/// subagents and headless runs (which overlap them). Name, share (amber from half: the model is
-/// the lever), and at the right what it read and wrote, `↓2.5G ↑9.9M`; what it read counts the
-/// cache, which is almost all of it.
+/// Under the limits, where this week's usage went: a header with IN (yellow) and OUT (green)
+/// once, then one row each for the Claude models, subagents and headless runs (which overlap
+/// the models). Name, then the share in the column of the bars' shares above (amber from half:
+/// the model is the lever), then what it read and wrote under IN and OUT; what it read counts
+/// the cache, which is almost all of it.
 fn breakdown_lines(breakdown: &Breakdown, width: usize) -> Vec<(String, usize)> {
+    // The bars' share column ends here: margin, label, blank, ten blocks, blank, share.
+    const SHARE_END: usize = 1 + LABEL_COLS + 1 + 10 + 1 + 4;
+    const FIELD: usize = 5;
+    let used = SHARE_END + 2 + FIELD + 1 + FIELD;
+    let header = (
+        format!(
+            "{}{BOLD}{}{:>FIELD$}{RESET} {}{BOLD}{:>FIELD$}{RESET}",
+            " ".repeat(SHARE_END + 2),
+            fg(AGE),
+            "IN",
+            fg(GREEN),
+            "OUT",
+        ),
+        used.min(width),
+    );
     let rows = breakdown
         .models
         .iter()
         .take(4)
         .chain([&breakdown.subagent, &breakdown.headless]);
-    rows.map(|row| {
-        let label = truncate(&row.name, 6);
+    let rows = rows.map(|row| {
+        let label = truncate(&row.name, SHARE_END - 5);
         let share = format!("{:.0}%", row.share);
-        let left = 1 + 6 + 1 + 4;
-        let tokens = format!(
-            "↓{:>5} ↑{:>5}",
-            tokens_label(row.input),
-            tokens_label(row.output)
-        );
-        let pad = width.saturating_sub(left + text_width(&tokens) + 1).max(1);
         let colour = if row.share >= 50.0 { AMBER } else { TAB };
         (
             format!(
-                " {}{label:<6}{RESET} {}{BOLD}{share:>4}{RESET}{}{}{tokens}{RESET}",
+                " {}{label:<w$}{RESET}{}{BOLD}{share:>4}{RESET}  {}{:>FIELD$}{RESET} {}{:>FIELD$}{RESET}",
                 fg(DIM),
                 fg(colour),
-                " ".repeat(pad),
-                fg(RESET_TIME),
+                fg(AGE),
+                tokens_label(row.input),
+                fg(GREEN),
+                tokens_label(row.output),
+                w = SHARE_END - 5,
             ),
-            (left + pad + text_width(&tokens)).min(width),
+            used.min(width),
         )
-    })
-    .collect()
+    });
+    std::iter::once(header).chain(rows).collect()
 }
 
 /// The colour of what is left to spend, in minor units: red under `alarm`, amber under twice it.

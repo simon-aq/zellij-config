@@ -54,10 +54,11 @@ From the top: the spaces, each with its agents under it, then Claude's usage and
  5h   ▮▮▮▯▯▯▯▯▯▯  32%  2h 05m
  7d   ▮▯▯▯▯▯▯▯▯▯   4%  Fri 07h
  left €16,27            €44,21
- opus    65%        ↓  77M ↑ 361k
- sonnet  34%        ↓  27M ↑ 130k
- sub     36%        ↓  40M ↑ 238k
- jobs     7%        ↓ 2.9M ↑  11k
+                          IN   OUT
+ opus             65%    77M  361k
+ sonnet           34%    27M  130k
+ sub              36%    40M  238k
+ jobs              7%   2.9M   11k
 ```
 
 - **spaces**: one row per Zellij session, the current one highlighted, with the most urgent
@@ -71,8 +72,9 @@ From the top: the spaces, each with its agents under it, then Claude's usage and
   tab's own agent, each by its own name, with the last note it reported on the line below
 - **usage breakdown**: under the limits, where this week's usage went since the seven-day limit
   last reset, one row each: every Claude model, then subagents and headless `claude -p` runs
-  (which overlap the models). Name, share (amber from half), and at the right what it read
-  (`↓`, cache included: it is almost all of it) and wrote (`↑`). Made by `claude-usage --summary` from the local
+  (which overlap the models). Name, share (in the column of the limits' shares above; amber from
+  half), and at the right what it read (`IN`, yellow, cache included: it is almost all of it)
+  and wrote (`OUT`, green), the two words once in a header row. Made by `claude-usage --summary` from the local
   session logs (dotfiles `home/scripts/claude-usage`), rewritten at most every five minutes
   into `~/.claude/cache/usage-breakdown.json`, left out once it is an hour old. The shares are a
   relative weight, not your quota
