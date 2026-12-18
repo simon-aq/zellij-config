@@ -1072,24 +1072,14 @@ mod tests {
         let mut director = in_tab(9, (1, "director"), "", None);
         director.topic = None;
         let agents = [
-            in_tab(
-                10,
-                (1, "director"),
-                "task 12: example",
-                Some(true),
-            ),
+            in_tab(10, (1, "director"), "task 12: example", Some(true)),
             in_tab(5, (1, "director"), "paridad OSS", Some(true)),
             director,
             in_tab(7, (2, "Tab #3"), "", None),
         ];
         assert_eq!(
             tree(&agents),
-            [
-                "director",
-                "  task 12: example",
-                "  paridad OSS",
-                "Tab #3"
-            ]
+            ["director", "  task 12: example", "  paridad OSS", "Tab #3"]
         );
     }
 
