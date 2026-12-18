@@ -18,8 +18,8 @@
 //!   limits to statusline scripts on subscription plans). Under them, the paid usage credits
 //!   ("extra usage") spent this month against their limit (`€13,72/€20`), from a file a
 //!   fetcher writes from Claude's usage endpoint, left out while that file is missing or more
-//!   than six hours old. Under them, where this week's usage went (the share of each Claude
-//!   model, then of subagents and headless runs), from `claude-usage --summary`, refreshed at
+//!   than six hours old. Under them, where this week's usage went, one row each (every Claude
+//!   model, then subagents and headless runs): share and tokens read and written, from `claude-usage --summary`, refreshed at
 //!   most every five minutes, left out once an hour old. The section is left out with none.
 //! - under it, the machine: cpu (the one-minute load against the CPUs), ram (MemAvailable
 //!   counts as free), swap and the root disk, as the same ten blocks, with the figures; and,
@@ -51,8 +51,8 @@ use agents_core::{
     age, age_columns, clean_title, filled_blocks, group_by_session, layout_child, parse_breakdown,
     parse_child_records, parse_extra_usage, parse_openrouter, parse_system, parse_usage,
     parse_utc_offset, reset_label, sort, status_note, system_meters, tab_name_from_title,
-    text_width, time_left, truncate, Agent, Breakdown, ChildRecord, ExtraUsage, OpenRouterCredits,
-    State, System, Usage, SPINNER, SYSTEM_SCRIPT,
+    text_width, time_left, tokens_label, truncate, Agent, Breakdown, ChildRecord, ExtraUsage,
+    OpenRouterCredits, State, System, Usage, SPINNER, SYSTEM_SCRIPT,
 };
 use zellij_tile::prelude::*;
 
@@ -174,41 +174,39 @@ fn counter_line(left: Option<(&str, (u8, u8, u8))>, spent: &str, width: usize) -
     )
 }
 
-/// Two lines under the limits: the share of each Claude model this week (the heaviest in amber
-/// from half on, since the model is the lever), then of subagents and headless `claude -p` runs.
+/// Under the limits, where this week's usage went, one row each: the Claude models, then
+/// subagents and headless runs (which overlap them). Name, share (amber from half: the model is
+/// the lever), and at the right what it read and wrote, `↓2.5G ↑9.9M`; what it read counts the
+/// cache, which is almost all of it.
 fn breakdown_lines(breakdown: &Breakdown, width: usize) -> Vec<(String, usize)> {
-    let line = |items: Vec<(String, f64)>| {
-        let (mut text, mut cols) = (String::new(), 0);
-        for (label, share) in items {
-            let value = format!("{share:.0}%");
-            // Two spaces between items, one before the first.
-            let gap = if text.is_empty() { 1 } else { 2 };
-            let item_cols = gap + text_width(&label) + 1 + text_width(&value);
-            if cols + item_cols > width {
-                break;
-            }
-            let colour = if share >= 50.0 { AMBER } else { TAB };
-            text.push_str(&format!(
-                "{}{}{label}{RESET} {}{BOLD}{value}{RESET}",
-                " ".repeat(gap),
-                fg(DIM),
-                fg(colour)
-            ));
-            cols += item_cols;
-        }
-        (text, cols)
-    };
-    let models = breakdown
+    let rows = breakdown
         .models
         .iter()
-        .take(3)
-        .map(|(name, share)| (name.clone(), *share))
-        .collect();
-    let who = vec![
-        ("sub".to_owned(), breakdown.subagent),
-        ("jobs".to_owned(), breakdown.headless),
-    ];
-    vec![line(models), line(who)]
+        .take(4)
+        .chain([&breakdown.subagent, &breakdown.headless]);
+    rows.map(|row| {
+        let label = truncate(&row.name, 6);
+        let share = format!("{:.0}%", row.share);
+        let left = 1 + 6 + 1 + 4;
+        let tokens = format!(
+            "↓{:>5} ↑{:>5}",
+            tokens_label(row.input),
+            tokens_label(row.output)
+        );
+        let pad = width.saturating_sub(left + text_width(&tokens) + 1).max(1);
+        let colour = if row.share >= 50.0 { AMBER } else { TAB };
+        (
+            format!(
+                " {}{label:<6}{RESET} {}{BOLD}{share:>4}{RESET}{}{}{tokens}{RESET}",
+                fg(DIM),
+                fg(colour),
+                " ".repeat(pad),
+                fg(RESET_TIME),
+            ),
+            (left + pad + text_width(&tokens)).min(width),
+        )
+    })
+    .collect()
 }
 
 /// The colour of what is left to spend, in minor units: red under `alarm`, amber under twice it.

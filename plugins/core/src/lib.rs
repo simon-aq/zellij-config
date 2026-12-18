@@ -637,25 +637,42 @@ pub fn parse_extra_usage(json: &str) -> Option<ExtraUsage> {
     })
 }
 
-/// Where this week's Claude usage went, as `claude-usage --summary` writes it: the share of each
-/// Claude model, and of subagents and headless `claude -p` runs, in percent, with when it was made.
+/// One row of where this week's Claude usage went: its share of the usage in percent, and the
+/// tokens behind it. `input` is everything it read (new input plus cache writes and reads).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Share {
+    pub name: String,
+    pub share: f64,
+    pub input: u64,
+    pub output: u64,
+}
+
+/// Where this week's Claude usage went, as `claude-usage --summary` writes it, with when.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Breakdown {
     pub at: i64,
-    /// Models from the biggest share down, by family: ("opus", 63.8).
-    pub models: Vec<(String, f64)>,
-    pub subagent: f64,
-    pub headless: f64,
+    /// Claude models, family by family, the biggest share first: "opus", "sonnet"…
+    pub models: Vec<Share>,
+    /// Subagents and headless `claude -p` runs: they overlap the models.
+    pub subagent: Share,
+    pub headless: Share,
 }
 
-/// Reads the file: `{"at": 1797586234, "models": [{"name": "opus", "share": 63.8}, …],
-/// "subagent": 31.6, "headless": 8.0}`. None for anything else, or with no model listed.
+/// Reads the file: `{"at": 1797586234, "models": [{"name": "opus", "share": 63.8, "input":
+/// 75836428, "output": 358756}, …], "subagent": {"share": 31.6, "input": …, "output": …},
+/// "headless": {…}}`. None for anything else, or with no model listed.
 pub fn parse_breakdown(json: &str) -> Option<Breakdown> {
     let value: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
-    let models: Vec<(String, f64)> = value["models"]
+    let share = |name: &str, v: &serde_json::Value| Share {
+        name: name.to_owned(),
+        share: v["share"].as_f64().unwrap_or(0.0),
+        input: v["input"].as_u64().unwrap_or(0),
+        output: v["output"].as_u64().unwrap_or(0),
+    };
+    let models: Vec<Share> = value["models"]
         .as_array()?
         .iter()
-        .filter_map(|m| Some((m["name"].as_str()?.to_owned(), m["share"].as_f64()?)))
+        .filter_map(|m| Some(share(m["name"].as_str()?, m)))
         .collect();
     if models.is_empty() {
         return None;
@@ -663,9 +680,21 @@ pub fn parse_breakdown(json: &str) -> Option<Breakdown> {
     Some(Breakdown {
         at: value["at"].as_i64().unwrap_or(0),
         models,
-        subagent: value["subagent"].as_f64().unwrap_or(0.0),
-        headless: value["headless"].as_f64().unwrap_or(0.0),
+        subagent: share("sub", &value["subagent"]),
+        headless: share("jobs", &value["headless"]),
     })
+}
+
+/// A token count in four or five columns: `812`, `24k`, `9.9M`, `2.5G`.
+pub fn tokens_label(n: u64) -> String {
+    match n {
+        n if n >= 10_000_000_000 => format!("{}G", n / 1_000_000_000),
+        n if n >= 1_000_000_000 => format!("{:.1}G", n as f64 / 1e9),
+        n if n >= 10_000_000 => format!("{}M", n / 1_000_000),
+        n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6),
+        n if n >= 1_000 => format!("{}k", n / 1_000),
+        n => n.to_string(),
+    }
 }
 
 /// The pay-as-you-go balance of an OpenRouter account, as a fetcher saved it from OpenRouter's
@@ -1411,16 +1440,43 @@ mod tests {
 
     #[test]
     fn the_breakdown_reads_what_claude_usage_writes() {
-        let json = r#"{"at":1797586234,"from":1797573600,"headless":8.0,"models":[{"name":"opus","share":63.8},{"name":"sonnet","share":35.3}],"subagent":31.6}"#;
+        let json = r#"{"at":1797586234,"from":1797573600,"headless":{"input":2860848,"output":11307,"share":7.0},"models":[{"name":"opus","share":64.6,"input":75836428,"output":358756},{"name":"sonnet","share":34.6,"input":26916666,"output":127184}],"subagent":{"share":36.0,"input":39077025,"output":235824}}"#;
         let b = parse_breakdown(json).unwrap();
+        assert_eq!(b.at, 1797586234);
+        assert_eq!(b.models.len(), 2);
         assert_eq!(
-            b.models,
-            vec![("opus".to_owned(), 63.8), ("sonnet".to_owned(), 35.3)]
+            (
+                b.models[0].name.as_str(),
+                b.models[0].share,
+                b.models[0].input,
+                b.models[0].output
+            ),
+            ("opus", 64.6, 75836428, 358756)
         );
-        assert_eq!((b.subagent, b.headless, b.at), (31.6, 8.0, 1797586234));
+        assert_eq!((b.subagent.name.as_str(), b.subagent.share), ("sub", 36.0));
+        assert_eq!(
+            (b.headless.name.as_str(), b.headless.output),
+            ("jobs", 11307)
+        );
         // Nothing to show without a model, or without a file.
         assert_eq!(parse_breakdown(r#"{"at":1,"models":[]}"#), None);
         assert_eq!(parse_breakdown(""), None);
+    }
+
+    #[test]
+    fn token_counts_fit_in_a_few_columns() {
+        let shown: Vec<String> = [
+            812,
+            24_000,
+            9_900_000,
+            2_500_000_000,
+            75_836_428,
+            31_000_000_000,
+        ]
+        .into_iter()
+        .map(tokens_label)
+        .collect();
+        assert_eq!(shown, ["812", "24k", "9.9M", "2.5G", "75M", "31G"]);
     }
 
     #[test]
