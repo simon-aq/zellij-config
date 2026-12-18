@@ -187,6 +187,37 @@ fn bar_line(label: &str, used: f64, share: &str, detail: &str, width: usize) -> 
 /// The column where a bar line's detail text starts (`4h 55m`, `07:00`): label, bar, share.
 const DETAIL_COL: usize = 1 + LABEL_COLS + 1 + 10 + 1 + 4 + 2;
 
+/// A line under a bar: the label, then `when` ending on the bar lines' share column (the edge of
+/// `103%`) and `detail` starting on their detail column (`10.3/10G`), so both read down the same
+/// edges as the bars above. One colour for both texts.
+fn edge_aligned_line(
+    label: &str,
+    when: &str,
+    detail: &str,
+    colour: (u8, u8, u8),
+    width: usize,
+) -> (String, usize) {
+    let left_cols = 1 + LABEL_COLS;
+    let share_end = DETAIL_COL - 2;
+    let pad = share_end
+        .saturating_sub(left_cols + text_width(when))
+        .max(1);
+    let gap = DETAIL_COL
+        .saturating_sub(left_cols + pad + text_width(when))
+        .max(1);
+    let used = left_cols + pad + text_width(when) + gap + text_width(detail);
+    (
+        format!(
+            " {}{label:<LABEL_COLS$}{RESET}{}{}{when}{}{detail}{RESET}",
+            fg(DIM),
+            " ".repeat(pad),
+            fg(colour),
+            " ".repeat(gap),
+        ),
+        used.min(width),
+    )
+}
+
 /// One plain line for a figure that only counts one way, no bar: what is left, then what was
 /// spent in the detail column of the bars above, so both read down the same edge.
 fn counter_line(left: Option<(&str, (u8, u8, u8))>, spent: &str, width: usize) -> (String, usize) {
@@ -1101,22 +1132,19 @@ cat "$f" 2>/dev/null"#;
             ));
             // The newest backup the bucket holds: when, and its snapshot id. Red once it is older
             // than a nightly run plus a day's slack, or when the bucket holds none at all.
-            let (stamp, colour) = match &backup.last {
+            let (when, id, colour) = match &backup.last {
                 Some((at, id)) => (
-                    format!("{} {id}", short_stamp(*at, self.utc_offset)),
+                    short_stamp(*at, self.utc_offset),
+                    id.as_str(),
                     if now - at > BACKUP_LAST_SECS {
                         RED_DIM
                     } else {
                         DIM
                     },
                 ),
-                None => ("none".to_owned(), RED_DIM),
+                None => ("none".to_owned(), "", RED_DIM),
             };
-            let stamp = truncate(&stamp, width.saturating_sub(6));
-            lines.push((
-                format!(" {}last{RESET} {}{stamp}{RESET}", fg(DIM), fg(colour)),
-                1 + 4 + 1 + text_width(&stamp),
-            ));
+            lines.push(edge_aligned_line("last", &when, id, colour, width));
             lines.push((String::new(), 0));
         }
         if let Some(since) = self.argos_since {
