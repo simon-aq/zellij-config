@@ -50,10 +50,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agents_core::{
     age, age_columns, clean_title, filled_blocks, group_by_session, layout_child, parse_argos,
     parse_backup, parse_breakdown, parse_child_records, parse_extra_usage, parse_openrouter,
-    parse_system, parse_usage, parse_utc_offset, reset_label, sort, status_note, system_meters,
-    tab_name_from_title, text_width, time_left, tokens_label, truncate, Agent, BackupBucket,
-    Breakdown, ChildRecord, ExtraUsage, OpenRouterCredits, State, System, Usage, ARGOS_SCRIPT,
-    SPINNER, SYSTEM_SCRIPT,
+    parse_system, parse_usage, parse_utc_offset, reset_label, short_stamp, sort, status_note,
+    system_meters, tab_name_from_title, text_width, time_left, tokens_label, truncate, Agent,
+    BackupBucket, Breakdown, ChildRecord, ExtraUsage, OpenRouterCredits, State, System, Usage,
+    ARGOS_SCRIPT, SPINNER, SYSTEM_SCRIPT,
 };
 use zellij_tile::prelude::*;
 
@@ -86,6 +86,8 @@ const BREAKDOWN_STALE_SECS: i64 = 3600;
 const EXTRA_STALE_SECS: i64 = 6 * 3600;
 /// Hours after which the backup bucket's reading is flagged as old (the fetcher runs hourly).
 const BACKUP_STALE_HOURS: i64 = 3;
+/// Age after which the newest backup counts as missed: a nightly run, and a day's slack.
+const BACKUP_LAST_SECS: i64 = 48 * 3600;
 /// Seconds between reads of the machine's load, and the idle redraw of the sidebar in view.
 const SYSTEM_SECS: u64 = 10;
 /// The stall (PSI `full avg10`, percent) from which "slow" shows, in amber, then red.
@@ -1094,6 +1096,24 @@ cat "$f" 2>/dev/null"#;
                 &share,
                 &backup.detail(),
                 width,
+            ));
+            // The newest backup the bucket holds: when, and its snapshot id. Red once it is older
+            // than a nightly run plus a day's slack, or when the bucket holds none at all.
+            let (stamp, colour) = match &backup.last {
+                Some((at, id)) => (
+                    format!("{} {id}", short_stamp(*at, self.utc_offset)),
+                    if now - at > BACKUP_LAST_SECS {
+                        RED
+                    } else {
+                        DIM
+                    },
+                ),
+                None => ("none".to_owned(), RED),
+            };
+            let stamp = truncate(&stamp, width.saturating_sub(6));
+            lines.push((
+                format!(" {}last{RESET} {}{stamp}{RESET}", fg(DIM), fg(colour)),
+                1 + 4 + 1 + text_width(&stamp),
             ));
             lines.push((String::new(), 0));
         }

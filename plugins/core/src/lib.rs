@@ -764,6 +764,8 @@ pub struct BackupBucket {
     pub name: String,
     pub used: u64,
     pub cap: u64,
+    /// The newest backup the bucket holds: when it was saved (unix seconds) and its snapshot id.
+    pub last: Option<(i64, String)>,
 }
 
 impl BackupBucket {
@@ -784,7 +786,8 @@ impl BackupBucket {
 }
 
 /// Reads the file the fetcher writes: `{"at": 1797456909, "backup": {"bucket": "name",
-/// "used_bytes": 10326306818, "cap_bytes": 10000000000}}`. None without a name or a cap.
+/// "used_bytes": 10326306818, "cap_bytes": 10000000000, "last_at": 1796263403, "last_id":
+/// "1a2bd37b"}}`. None without a name or a cap; no last backup when either of its two is missing.
 pub fn parse_backup(json: &str) -> Option<BackupBucket> {
     let value: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
     let backup = &value["backup"];
@@ -796,7 +799,36 @@ pub fn parse_backup(json: &str) -> Option<BackupBucket> {
             .to_owned(),
         used: backup["used_bytes"].as_u64()?,
         cap: backup["cap_bytes"].as_u64().filter(|&c| c > 0)?,
+        last: backup["last_at"]
+            .as_i64()
+            .zip(backup["last_id"].as_str().filter(|id| !id.is_empty()))
+            .map(|(at, id)| (at, id.to_owned())),
     })
+}
+
+/// A moment as local month-day and time, `12-03 02:03`, so a date reads the same wherever the
+/// sidebar runs. `utc_offset` in seconds.
+pub fn short_stamp(at: i64, utc_offset: i64) -> String {
+    let local = at + utc_offset;
+    let seconds = local.rem_euclid(86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = local.div_euclid(86_400) + 719_468;
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    format!(
+        "{month:02}-{day:02} {:02}:{:02}",
+        seconds / 3600,
+        seconds % 3600 / 60
+    )
 }
 
 /// The sign for a currency code: `€` for EUR; the code itself, with a space, for one unknown.
@@ -1566,9 +1598,34 @@ mod tests {
         );
         let small = json.replace("10326306818", "2500000000");
         assert_eq!(parse_backup(&small).unwrap().detail(), "2.5/10G");
+        assert_eq!(
+            bucket.last, None,
+            "a file without a last backup still reads"
+        );
+        let with_last = json.replace(
+            "\"cap_bytes\":10000000000",
+            "\"cap_bytes\":10000000000,\"last_at\":1796263403,\"last_id\":\"1a2bd37b\"",
+        );
+        assert_eq!(
+            parse_backup(&with_last).unwrap().last,
+            Some((1796263403, "1a2bd37b".to_owned()))
+        );
         assert_eq!(parse_backup(&json.replace("10000000000", "0")), None);
         assert_eq!(parse_backup(&json.replace("offsite", "")), None);
         assert_eq!(parse_backup(""), None);
+    }
+
+    #[test]
+    fn a_moment_reads_as_local_month_day_and_time() {
+        assert_eq!(short_stamp(1796263403, 0), "12-03 02:03");
+        assert_eq!(short_stamp(1796263403, 3600), "12-03 03:03");
+        assert_eq!(
+            short_stamp(1796263403, -3 * 3600),
+            "12-02 23:03",
+            "the date goes back with the offset"
+        );
+        assert_eq!(short_stamp(951_782_400, 0), "02-29 00:00", "a leap day");
+        assert_eq!(short_stamp(0, 0), "01-01 00:00");
     }
 
     #[test]
