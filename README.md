@@ -180,6 +180,14 @@ scope of its own, `zellij-<date>-<pid>` (`ZJ_SERVER_MEMORY_MAX`, default 8G;
 Without arguments it attaches to session `main`, creating it. Without a user systemd both
 run plain `zellij`.
 
+Never run `zellij attach` inside a pane of another Zellij session (a "combined view" of
+several sessions). The outer server redraws the whole inner session into that pane for as
+long as it runs: in a measured case the outer server grew about 15 MB a minute, to 1.5 GB in
+under two hours, while servers of ordinary sessions stayed between 16 and 250 MB for days;
+killing only the nested client stopped the growth at once. To reach another session from the
+one you are in, click its name in the agents sidebar (it switches the client, no second
+client is started), or open the session manager.
+
 ## Keeping sessions current
 
 - `plugins/reload.sh [--no-build] [session...]` rebuilds the plugins and reloads them in
