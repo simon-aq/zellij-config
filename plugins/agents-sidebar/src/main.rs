@@ -41,8 +41,6 @@
 //!   usage_title "claude"            title of the usage section
 //!   extra_file  "/path/extra.json"  the credits file (default ~/.claude/cache/extra-usage.json)
 //!   day_names   "Sun Mon … Sat"     weekday names for a reset more than a day away
-//!   system_title "system"           title of the machine's section
-//!   slow_label   "slow"             word by that title while the machine stalls
 
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -512,14 +510,11 @@ impl ZellijPlugin for Sidebar {
             .get("usage_title")
             .cloned()
             .unwrap_or_else(|| "claude".to_owned());
-        self.system_title = configuration
-            .get("system_title")
-            .cloned()
-            .unwrap_or_else(|| "system".to_owned());
-        self.slow_label = configuration
-            .get("slow_label")
-            .cloned()
-            .unwrap_or_else(|| "slow".to_owned());
+        // Fixed English, not read from the layout: a running plugin can only be reloaded with the
+        // configuration it started with, so a layout that still names these would keep the
+        // old Spanish words in every session.
+        self.system_title = "system".to_owned();
+        self.slow_label = "slow".to_owned();
         let days = configuration
             .get("day_names")
             .map(|d| d.split_whitespace().map(str::to_owned).collect::<Vec<_>>())

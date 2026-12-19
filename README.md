@@ -146,8 +146,6 @@ Options, set on the plugin in a layout (all optional):
 | `openrouter_file` | `~/.claude/cache/openrouter-credits.json` | Where the OpenRouter balance is read from |
 | `backup_file` | `~/.claude/cache/backup-bucket.json` | Where the backup bucket's use is read from |
 | `day_names` | `Sun Mon Tue Wed Thu Fri Sat` | Weekday names for a reset more than a day away |
-| `system_title` | `system` | Title of the machine's section |
-| `slow_label` | `slow` | Word by that title while the machine stalls |
 
 ## The top bar
 
