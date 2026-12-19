@@ -1289,7 +1289,7 @@ cat "$f" 2>/dev/null"#;
                 ),
                 None => ("none".to_owned(), "", RED_DIM),
             };
-            lines.push(edge_aligned_line("last", &when, id, colour, width));
+            lines.push(edge_aligned_line("last", id, &when, colour, width));
             lines.push((String::new(), 0));
         }
         if let Some(mirror) = &self.mirror {
@@ -1304,8 +1304,8 @@ cat "$f" 2>/dev/null"#;
             };
             lines.push(edge_aligned_line(
                 "last",
-                &short_stamp(mirror.last_at, self.utc_offset),
                 mirror.id.as_deref().unwrap_or(""),
+                &short_stamp(mirror.last_at, self.utc_offset),
                 colour,
                 width,
             ));
