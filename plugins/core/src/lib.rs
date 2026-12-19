@@ -947,7 +947,7 @@ pub fn time_left(resets_at: i64, now: i64) -> String {
 /// Prints what [`parse_system`] reads, from /proc and df only: cheap enough to run every few
 /// seconds on a busy machine. A file the kernel lacks (no PSI under WSL) only drops its line.
 pub const SYSTEM_SCRIPT: &str =
-    "nproc; cat /proc/loadavg /proc/meminfo /proc/pressure/memory /proc/pressure/io; df -Pk /";
+    "nproc; cat /proc/loadavg /proc/meminfo /proc/pressure/memory /proc/pressure/io /proc/uptime; grep ^cpu /proc/stat; cat /proc/diskstats; df -Pk /";
 
 /// Prints, when mneme's Argos is running, the epoch second its pass started, which
 /// [`parse_argos`] reads; prints nothing otherwise. An Argos run has no tab, so this is the only
@@ -1038,6 +1038,135 @@ pub struct Meter {
     pub label: &'static str,
     pub share: f64,
     pub detail: String,
+}
+
+/// The machine's moment-by-moment figures behind the popup: per-CPU time and disk traffic. They
+/// are counters since boot, so a rate needs two of them: see [`detail_rates`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Detail {
+    /// Seconds since boot when it was read (`/proc/uptime`).
+    pub uptime: f64,
+    /// Per CPU, in order: ticks spent busy and ticks in all.
+    pub cpus: Vec<(u64, u64)>,
+    /// 512-byte sectors read and written, summed over the whole disks (not their partitions).
+    pub sectors: Option<(u64, u64)>,
+}
+
+/// Whether a `/proc/diskstats` name is a whole disk: `sda`, `vdb`, `xvdc`, `nvme0n1`, `mmcblk0`,
+/// and not a partition of one (`sda1`, `nvme0n1p2`), a device-mapper volume, a loop or a zram.
+fn is_whole_disk(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    if let Some(rest) = name.strip_prefix("nvme") {
+        return rest
+            .split_once('n')
+            .is_some_and(|(controller, namespace)| digits(controller) && digits(namespace));
+    }
+    if let Some(rest) = name.strip_prefix("mmcblk") {
+        return digits(rest);
+    }
+    ["sd", "vd", "xvd", "hd"].iter().any(|prefix| {
+        name.strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_lowercase()))
+    })
+}
+
+/// Reads [`SYSTEM_SCRIPT`]'s `/proc/uptime`, `cpuN` lines of `/proc/stat` and `/proc/diskstats`.
+/// None without the uptime or any CPU line.
+pub fn parse_detail(text: &str) -> Option<Detail> {
+    let mut detail = Detail::default();
+    let mut have_uptime = false;
+    let mut sectors: Option<(u64, u64)> = None;
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let Some(&first) = fields.first() else {
+            continue;
+        };
+        if let Some(index) = first.strip_prefix("cpu") {
+            if !index.is_empty() && index.chars().all(|c| c.is_ascii_digit()) {
+                // user nice system idle iowait irq softirq steal: guest time is inside user.
+                let ticks: Vec<u64> = fields[1..]
+                    .iter()
+                    .take(8)
+                    .filter_map(|f| f.parse().ok())
+                    .collect();
+                if ticks.len() >= 4 {
+                    let total: u64 = ticks.iter().sum();
+                    let idle = ticks[3] + ticks.get(4).copied().unwrap_or(0);
+                    detail.cpus.push((total.saturating_sub(idle), total));
+                }
+            }
+        } else if fields.len() == 2
+            && fields
+                .iter()
+                .all(|f| f.contains('.') && f.parse::<f64>().is_ok())
+        {
+            detail.uptime = fields[0].parse().unwrap_or(0.0);
+            have_uptime = true;
+        } else if fields.len() >= 10
+            && fields[0].parse::<u32>().is_ok()
+            && fields[1].parse::<u32>().is_ok()
+            && is_whole_disk(fields[2])
+        {
+            if let (Ok(read), Ok(written)) = (fields[5].parse::<u64>(), fields[9].parse::<u64>()) {
+                let (r, w) = sectors.unwrap_or((0, 0));
+                sectors = Some((r + read, w + written));
+            }
+        }
+    }
+    detail.sectors = sectors;
+    (have_uptime && !detail.cpus.is_empty()).then_some(detail)
+}
+
+/// What changed between two [`Detail`] readings, per second.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rates {
+    /// Each CPU's busy share, in percent.
+    pub cpus: Vec<f64>,
+    /// Bytes read and written per second by the disks.
+    pub disk: Option<(f64, f64)>,
+}
+
+/// The rates between an earlier reading and a later one. None when they are under a fifth of a
+/// second apart, or from different machines' worth of CPUs.
+pub fn detail_rates(before: &Detail, now: &Detail) -> Option<Rates> {
+    let seconds = now.uptime - before.uptime;
+    if seconds < 0.2 || before.cpus.len() != now.cpus.len() {
+        return None;
+    }
+    let cpus = before
+        .cpus
+        .iter()
+        .zip(&now.cpus)
+        .map(|(&(busy0, total0), &(busy1, total1))| {
+            let total = total1.saturating_sub(total0);
+            if total == 0 {
+                0.0
+            } else {
+                (busy1.saturating_sub(busy0) as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+            }
+        })
+        .collect();
+    let disk = before.sectors.zip(now.sectors).map(|((r0, w0), (r1, w1))| {
+        (
+            r1.saturating_sub(r0) as f64 * 512.0 / seconds,
+            w1.saturating_sub(w0) as f64 * 512.0 / seconds,
+        )
+    });
+    Some(Rates { cpus, disk })
+}
+
+/// A transfer rate in decimal units: `0B/s`, `340k/s`, `1.2M/s`.
+pub fn rate_label(bytes_per_second: f64) -> String {
+    let b = bytes_per_second.max(0.0);
+    if b >= 1e9 {
+        format!("{}G/s", short_number(b / 1e9))
+    } else if b >= 1e6 {
+        format!("{}M/s", short_number(b / 1e6))
+    } else if b >= 1e3 {
+        format!("{:.0}k/s", b / 1e3)
+    } else {
+        format!("{b:.0}B/s")
+    }
 }
 
 /// The bars to draw for the machine, in a fixed order: cpu (load against the CPUs), ram, swap
@@ -1651,7 +1780,8 @@ mod tests {
 
     #[test]
     fn the_workstation_copy_reads_from_the_same_file() {
-        let json = r#"{"at":1,"wsl":{"last_at":1797681875,"last_id":"06405454","size_bytes":3100000000}}"#;
+        let json =
+            r#"{"at":1,"wsl":{"last_at":1797681875,"last_id":"06405454","size_bytes":3100000000}}"#;
         let copy = parse_mirror_backup(json).unwrap();
         assert_eq!(copy.last_at, 1797681875);
         assert_eq!(copy.id.as_deref(), Some("06405454"));
@@ -1662,6 +1792,44 @@ mod tests {
         assert_eq!(parse_mirror_backup(r#"{"wsl":{}}"#), None);
         assert_eq!(parse_mirror_backup(r#"{"backup":{}}"#), None);
         assert_eq!(size_label(480_000_000), "480M");
+    }
+
+    const BEFORE: &str = "8
+cpu  400 0 100 4000 50 0 0 0 0 0
+cpu0 100 0 25 1000 10 0 0 0 0 0
+cpu1 300 0 75 3000 40 0 0 0 0 0
+ 259       0 nvme0n1 100 0 2000 5 50 0 1000 7 0 0 0
+ 259       1 nvme0n1p1 90 0 1800 4 40 0 900 6 0 0 0
+ 253       0 dm-0 90 0 1800 4 40 0 900 6 0 0 0
+   8       0 sda 10 0 400 1 5 0 200 1 0 0 0
+1000.50 7000.25
+";
+
+    #[test]
+    fn per_cpu_time_and_whole_disk_sectors_are_read() {
+        let detail = parse_detail(BEFORE).unwrap();
+        assert_eq!(detail.uptime, 1000.5);
+        assert_eq!(detail.cpus, vec![(125, 1135), (375, 3415)]);
+        // nvme0n1 and sda count; the partition and the device-mapper volume do not.
+        assert_eq!(detail.sectors, Some((2400, 1200)));
+        assert_eq!(parse_detail("8\n"), None);
+    }
+
+    #[test]
+    fn rates_come_from_two_readings() {
+        let before = parse_detail(BEFORE).unwrap();
+        let after = Detail {
+            uptime: 1002.5,
+            cpus: vec![(125 + 100, 1135 + 200), (375, 3415 + 200)],
+            sectors: Some((2400 + 2000, 1200 + 1000)),
+        };
+        let rates = detail_rates(&before, &after).unwrap();
+        assert_eq!(rates.cpus, vec![50.0, 0.0]);
+        assert_eq!(rates.disk, Some((512_000.0, 256_000.0)));
+        assert_eq!(detail_rates(&before, &before), None, "no time between them");
+        assert_eq!(rate_label(512_000.0), "512k/s");
+        assert_eq!(rate_label(1_200_000.0), "1.2M/s");
+        assert_eq!(rate_label(0.0), "0B/s");
     }
 
     #[test]

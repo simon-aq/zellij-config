@@ -80,8 +80,10 @@ From the top: the spaces, each with its agents under it, then Claude's usage and
   percentage is a whole number: one point is 7% of the day's share
 - **usage breakdown**: where this week's usage went since the seven-day limit last reset, in a
   framed box drawn over the sidebar, right above the usage rows, when the mouse moves over the `claude`, `5h`, `7d`, `1d` or
-  credits rows (or clicks one), and closes itself two seconds after the mouse last touched it or
-  those rows (a terminal gives no "mouse left" event, so a resting mouse counts as gone). One row each: every Claude model with its version (`opus 5.5`), then `subagents` (the helpers a
+  credits rows (or clicks one). It stays up while the mouse rests on it or on those rows and goes
+  as soon as the mouse moves onto anything else in the sidebar (a terminal gives no "mouse left"
+  event, so after 30 seconds with no mouse event at all it also goes, for a mouse that left the
+  pane). One row each: every Claude model with its version (`opus 5.5`), then `subagents` (the helpers a
   session launches) and `auto jobs` (headless `claude -p` runs); both overlap the models. Name, share (in the column of the limits' shares above; amber from
   half), and at the right what it read (`IN`, yellow, cache included: it is almost all of it)
   and wrote (`OUT`, green), the two words once in a header row. Made by `claude-usage --summary` from the local
@@ -121,6 +123,11 @@ From the top: the spaces, each with its agents under it, then Claude's usage and
 - **machine**: cpu (one-minute load against the CPUs), ram, swap and the root disk as the
   same blocks, and `slow N%` by the title while every task waits on memory or the disk
   (PSI `full avg10`, amber from 5%, red from 20%)
+  Hovering or clicking these rows opens a framed popup right above them (same rules as the usage
+  breakdown): every CPU's busy share as it is now (`c0`, `c1`...; more than fit are counted in a
+  last row) and the disks' read and write per second, refreshed every second while it is up. Rates
+  come from two readings of `/proc/stat` and `/proc/diskstats` (whole disks only, not partitions,
+  device-mapper volumes or zram); until two exist it says `reading…`
 
 Where the rows come from (Zellij 0.46): in the current session, every pane whose program
 reports its state through OSC 7501, idle agents included; in other sessions, the panes

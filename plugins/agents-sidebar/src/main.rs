@@ -18,7 +18,7 @@
 //!   limits to statusline scripts on subscription plans). Under them, the paid usage credits
 //!   ("extra usage") spent this month against their limit (`€13,72/€20`), from a file a
 //!   fetcher writes from Claude's usage endpoint, left out while that file is missing or more
-//!   than six hours old. Where this week's usage went is a framed box drawn over the column while the mouse is on these rows (hover or click) and two seconds after, one row each (every Claude
+//!   than six hours old. Where this week's usage went is a framed box drawn over the column while the mouse is on these rows (hover or click) or on the box, one row each (every Claude
 //!   model, then subagents and headless runs): share and tokens read and written (IN and OUT), from `claude-usage --summary`, refreshed at
 //!   most every five minutes, left out once an hour old. The section is left out with none.
 //! - under it, the machine: cpu (the one-minute load against the CPUs), ram (MemAvailable
@@ -48,12 +48,13 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agents_core::{
-    age, age_columns, clean_title, filled_blocks, group_by_session, layout_child, parse_argos,
-    parse_backup, parse_breakdown, parse_child_records, parse_extra_usage, parse_mirror_backup,
-    parse_openrouter, parse_system, parse_usage, parse_utc_offset, reset_label, short_stamp,
-    size_label, sort, status_note, system_meters, tab_name_from_title, text_width, time_left,
-    tokens_label, truncate, Agent, BackupBucket, Breakdown, ChildRecord, ExtraUsage, MirrorBackup,
-    OpenRouterCredits, State, System, Usage, ARGOS_SCRIPT, SPINNER, SYSTEM_SCRIPT,
+    age, age_columns, clean_title, detail_rates, filled_blocks, group_by_session, layout_child,
+    parse_argos, parse_backup, parse_breakdown, parse_child_records, parse_detail,
+    parse_extra_usage, parse_mirror_backup, parse_openrouter, parse_system, parse_usage,
+    parse_utc_offset, rate_label, reset_label, short_stamp, size_label, sort, status_note,
+    system_meters, tab_name_from_title, text_width, time_left, tokens_label, truncate, Agent,
+    BackupBucket, Breakdown, ChildRecord, Detail, ExtraUsage, MirrorBackup, OpenRouterCredits,
+    Rates, State, System, Usage, ARGOS_SCRIPT, SPINNER, SYSTEM_SCRIPT,
 };
 use zellij_tile::prelude::*;
 
@@ -99,9 +100,13 @@ const STALL_ALARM: f64 = 20.0;
 const LABEL_COLS: usize = 4;
 /// How early a timer may fire and still find a read due.
 const READ_SLACK_MS: u64 = 500;
-/// How long the usage popup stays up after the mouse last touched it or the usage rows. A
-/// terminal sends no "mouse left" event, so a mouse at rest counts as gone.
-const POPUP_LINGER_MS: u64 = 2000;
+/// How long a popup stays up with no mouse event at all. A terminal sends no "mouse left" event,
+/// so a popup stays while the mouse rests on it and goes when the mouse moves onto anything else
+/// in the sidebar; this only takes it down when the mouse left the pane without a word.
+const POPUP_IDLE_MS: u64 = 30_000;
+/// The popup's own timer: a value no other timer uses, so its events are told apart. While a
+/// popup is up it checks the idle time and, for the machine's, reads the figures again.
+const POPUP_TICK_SECS: f64 = 1.37;
 /// The line between the sidebar and the terminals, like herdr's.
 const EDGE: &str = "│";
 const EDGE_COLOUR: (u8, u8, u8) = (69, 71, 90);
@@ -299,12 +304,21 @@ fn breakdown_lines(breakdown: &Breakdown, width: usize) -> Vec<(String, usize)> 
 /// The usage popup: the breakdown table in a frame with the section's title, drawn over the
 /// column above the usage rows, so it reads as a window laid over what is under it.
 fn popup_box(breakdown: &Breakdown, title: &str, width: usize) -> Vec<(String, usize)> {
+    framed(
+        title,
+        breakdown_lines(breakdown, width.saturating_sub(2)),
+        width,
+    )
+}
+
+/// Rows in a frame with the title in its top edge, each padded to the frame's width.
+fn framed(title: &str, rows: Vec<(String, usize)>, width: usize) -> Vec<(String, usize)> {
     let inner = width.saturating_sub(2);
     let frame = |text: String| format!("{}{text}{RESET}", fg(RESET_TIME));
     let head = format!("─ {title} ");
     let fill = inner.saturating_sub(text_width(&head));
     let mut lines = vec![(frame(format!("┌{head}{}┐", "─".repeat(fill))), width)];
-    for (text, used) in breakdown_lines(breakdown, inner) {
+    for (text, used) in rows {
         lines.push((
             format!(
                 "{}│{RESET}{text}{}{}│{RESET}",
@@ -317,6 +331,23 @@ fn popup_box(breakdown: &Breakdown, title: &str, width: usize) -> Vec<(String, u
     }
     lines.push((frame(format!("└{}┘", "─".repeat(inner))), width));
     lines
+}
+
+/// A figure with its label on the left and the figure ending on the bars' share column.
+fn rate_line(label: &str, rate: &str, width: usize) -> (String, usize) {
+    let pad = SHARE_END
+        .saturating_sub(1 + text_width(label) + text_width(rate))
+        .max(1);
+    let used = 1 + text_width(label) + pad + text_width(rate);
+    (
+        format!(
+            " {}{label}{RESET}{}{BOLD}{}{RESET}",
+            fg(DIM),
+            " ".repeat(pad),
+            figure(rate, TAB),
+        ),
+        used.min(width),
+    )
 }
 
 /// What is left and what was spent, side by side with a slash: `left $7,07 / $42,93`.
@@ -427,10 +458,14 @@ struct Sidebar {
     children: Vec<ChildRecord>,
     /// The second Argos's pass started, while one runs: it has no tab to show it.
     argos_since: Option<u64>,
-    /// Until when the usage popup stays up (milliseconds, 0 when it is down), and how many timers
-    /// were asked for it beside the sidebar's own (any timer event may be either).
-    popup_until_ms: u64,
-    popup_timers: u32,
+    /// The popup that is up, if any, and when the mouse last moved on it (milliseconds).
+    popup: Option<Popup>,
+    popup_seen_ms: u64,
+    /// Whether the popup's own timer is in flight (timers cannot be cancelled).
+    popup_tick_armed: bool,
+    /// The machine's per-CPU and disk counters as last read, and the rates between the last two.
+    detail: Option<Detail>,
+    rates: Option<Rates>,
     /// The minute (since the epoch) the last timer tick drew: ages change once a minute.
     drawn_minute: u64,
 }
@@ -442,9 +477,16 @@ enum Target {
     Nothing,
     Session(String),
     Agent(usize),
-    /// The usage rows, and the popup drawn over the column: hovering or clicking them keeps
-    /// the popup up.
+    /// The rows a popup opens from, and that popup drawn over the column: hovering or clicking
+    /// them keeps it up.
+    Popup(Popup),
+}
+
+/// The popups: where this week's Claude usage went, and the machine's CPUs and disks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Popup {
     Usage,
+    System,
 }
 
 register_plugin!(Sidebar);
@@ -556,13 +598,8 @@ impl ZellijPlugin for Sidebar {
                 self.global = global;
                 self.refresh()
             }
+            Event::Timer(secs) if (secs - POPUP_TICK_SECS).abs() < 1e-6 => self.popup_tick(),
             Event::Timer(_) => {
-                let popup_changed = self.popup_tick();
-                if self.popup_timers > 0 {
-                    // One of the popup's: the sidebar's own is another event, or this one.
-                    self.popup_timers -= 1;
-                    return popup_changed;
-                }
                 self.timer_armed = false;
                 self.frame = (self.frame + 1) % SPINNER.len();
                 self.read_usage();
@@ -628,14 +665,29 @@ impl ZellijPlugin for Sidebar {
                 changed
             }
             Event::RunCommandResult(_, stdout, _, context) if context.contains_key("system") => {
-                let system = parse_system(&String::from_utf8_lossy(&stdout));
-                let changed = system != self.system;
+                let text = String::from_utf8_lossy(&stdout);
+                let system = parse_system(&text);
+                let mut changed = system != self.system;
                 self.system = system;
+                // The counters since boot: the rates are what changed since the last reading.
+                if let Some(detail) = parse_detail(&text) {
+                    let rates = self
+                        .detail
+                        .as_ref()
+                        .and_then(|before| detail_rates(before, &detail));
+                    if rates.is_some() {
+                        changed |= self.popup == Some(Popup::System) && rates != self.rates;
+                        self.rates = rates;
+                    }
+                    self.detail = Some(detail);
+                }
                 changed
             }
             Event::Key(key) => self.on_key(key),
             Event::Mouse(Mouse::LeftClick(line, _)) => {
-                match self.targets.get(line.max(0) as usize).cloned() {
+                let target = self.targets.get(line.max(0) as usize).cloned();
+                let on_popup = matches!(target, Some(Target::Popup(_)));
+                match target {
                     Some(Target::Session(name)) => {
                         if self.session.as_deref() != Some(name.as_str()) {
                             switch_session(Some(&name));
@@ -646,17 +698,22 @@ impl ZellijPlugin for Sidebar {
                         self.jump();
                     }
                     // Click as well as hover, for a terminal that sends no mouse motion.
-                    Some(Target::Usage) => {
-                        self.show_usage_popup();
+                    Some(Target::Popup(kind)) => {
+                        self.show_popup(kind);
                     }
                     _ => {}
                 }
+                if !on_popup {
+                    self.popup = None;
+                }
                 true
             }
-            Event::Mouse(Mouse::Hover(line, _)) => {
-                matches!(self.targets.get(line.max(0) as usize), Some(Target::Usage))
-                    && self.show_usage_popup()
-            }
+            // Hover is sent when the mouse moves: on a popup's rows it keeps that popup up for as
+            // long as the mouse rests there, anywhere else in the sidebar it takes it down.
+            Event::Mouse(Mouse::Hover(line, _)) => match self.targets.get(line.max(0) as usize) {
+                Some(&Target::Popup(kind)) => self.show_popup(kind),
+                _ => self.popup.take().is_some(),
+            },
             Event::Mouse(Mouse::ScrollDown(_)) => self.move_selection(1),
             Event::Mouse(Mouse::ScrollUp(_)) => self.move_selection(-1),
             _ => false,
@@ -865,7 +922,7 @@ impl ZellijPlugin for Sidebar {
         }
         // Claude's usage and the machine at the bottom, always in view: the agents above give
         // way to them.
-        let (usage, usage_rows) = self.bottom_lines(width);
+        let (usage, usage_rows, system_rows) = self.bottom_lines(width);
         if !usage.is_empty() && rows > usage.len() {
             let room = rows - usage.len();
             lines.truncate(room);
@@ -874,26 +931,32 @@ impl ZellijPlugin for Sidebar {
             targets.resize(room, Target::Nothing);
             targets.extend((0..usage.len()).map(|i| {
                 if usage_rows.contains(&i) {
-                    Target::Usage
+                    Target::Popup(Popup::Usage)
+                } else if system_rows.contains(&i) {
+                    Target::Popup(Popup::System)
                 } else {
                     Target::Nothing
                 }
             }));
             lines.extend(usage);
-            // The popup: a framed box right above the rule, over the agents, as high as the table.
+            // The popup: a framed box over what is above its rows, ending on the line right above
+            // them: the usage table above the whole bottom block, the machine's CPUs and disks
+            // above the machine's own rows (so the mouse moving up from those rows lands on it).
             let now = (now_ms() / 1000) as i64;
-            let table = self
-                .breakdown
-                .as_ref()
-                .filter(|b| now - b.at < BREAKDOWN_STALE_SECS)
-                .filter(|_| self.popup_until_ms > now_ms());
-            if let Some(table) = table {
-                let boxed = popup_box(table, &self.usage_title, width);
-                if room >= boxed.len() {
-                    let top = room - boxed.len();
+            let popup = match self.popup {
+                Some(Popup::Usage) => self
+                    .breakdown
+                    .as_ref()
+                    .filter(|b| now - b.at < BREAKDOWN_STALE_SECS)
+                    .map(|table| (popup_box(table, &self.usage_title, width), room)),
+                Some(Popup::System) => self.system_popup(width, room + system_rows.start),
+                None => None,
+            };
+            if let Some((boxed, bottom)) = popup {
+                if let Some(top) = bottom.checked_sub(boxed.len()) {
                     for (i, line) in boxed.into_iter().enumerate() {
                         lines[top + i] = line;
-                        targets[top + i] = Target::Usage;
+                        targets[top + i] = Target::Popup(self.popup.unwrap_or(Popup::Usage));
                     }
                 }
             }
@@ -939,32 +1002,88 @@ impl Sidebar {
             && now_ms().saturating_sub(read_ms) + READ_SLACK_MS >= secs * 1000
     }
 
-    /// The mouse is on the usage rows (or the popup): the popup stays up POPUP_LINGER_MS from now.
-    /// Whether it has to be drawn (it just came up).
-    fn show_usage_popup(&mut self) -> bool {
-        let was_up = self.popup_until_ms > now_ms();
-        self.popup_until_ms = now_ms() + POPUP_LINGER_MS;
-        if !was_up {
-            set_timeout(POPUP_LINGER_MS as f64 / 1000.0 + 0.05);
-            self.popup_timers += 1;
+    /// The machine's popup: every CPU's busy share as it is now, and what the disks read and
+    /// write per second, in a frame ending on line `bottom`. The cores that do not fit above
+    /// it are counted in a last row. None before two readings exist to take a rate from.
+    fn system_popup(&self, width: usize, bottom: usize) -> Option<(Vec<(String, usize)>, usize)> {
+        let inner = width.saturating_sub(2);
+        let mut rows: Vec<(String, usize)> = vec![];
+        match &self.rates {
+            None => rows.push((format!(" {}reading…{RESET}", fg(DIM)), 9)),
+            Some(rates) => {
+                // The frame's two edges, and for the disks a gap and two rows.
+                let fixed = 2 + if rates.disk.is_some() { 3 } else { 0 };
+                let room = bottom.saturating_sub(fixed);
+                let shown = if rates.cpus.len() <= room {
+                    rates.cpus.len()
+                } else {
+                    room.saturating_sub(1)
+                };
+                for (i, busy) in rates.cpus.iter().take(shown).enumerate() {
+                    rows.push(bar_line(
+                        &format!("c{i}"),
+                        *busy,
+                        &format!("{busy:.0}%"),
+                        "",
+                        inner,
+                    ));
+                }
+                if shown < rates.cpus.len() {
+                    let more = format!("+{} more", rates.cpus.len() - shown);
+                    rows.push((format!(" {}{more}{RESET}", fg(DIM)), 1 + text_width(&more)));
+                }
+                if let Some((read, written)) = rates.disk {
+                    rows.push((String::new(), 0));
+                    rows.push(rate_line("disk read", &rate_label(read), inner));
+                    rows.push(rate_line("disk write", &rate_label(written), inner));
+                }
+            }
         }
-        !was_up
+        Some((framed(&self.system_title, rows, width), bottom))
     }
 
-    /// A timer event: takes the popup down once its time is up; until then asks for another
-    /// look when it will be. Whether the popup went down (a redraw).
-    fn popup_tick(&mut self) -> bool {
-        if self.popup_until_ms == 0 {
-            return false;
+    /// The mouse is on a popup's rows or on the popup: it stays up while the mouse stays there.
+    /// Whether it has to be drawn (it just came up, or another one was up).
+    fn show_popup(&mut self, kind: Popup) -> bool {
+        let changed = self.popup != Some(kind);
+        self.popup = Some(kind);
+        self.popup_seen_ms = now_ms();
+        if changed && kind == Popup::System {
+            self.read_system_now();
         }
-        let now = now_ms();
-        if now >= self.popup_until_ms {
-            self.popup_until_ms = 0;
+        if !self.popup_tick_armed {
+            set_timeout(POPUP_TICK_SECS);
+            self.popup_tick_armed = true;
+        }
+        changed
+    }
+
+    /// The popup's timer: takes the popup down when the mouse has been silent for POPUP_IDLE_MS
+    /// and, while the machine's is up, reads its figures again each second. Whether it went down.
+    fn popup_tick(&mut self) -> bool {
+        let Some(kind) = self.popup else {
+            self.popup_tick_armed = false;
+            return false;
+        };
+        if now_ms().saturating_sub(self.popup_seen_ms) > POPUP_IDLE_MS {
+            self.popup = None;
+            self.popup_tick_armed = false;
             return true;
         }
-        set_timeout((self.popup_until_ms - now) as f64 / 1000.0 + 0.05);
-        self.popup_timers += 1;
+        if kind == Popup::System {
+            self.read_system_now();
+        }
+        set_timeout(POPUP_TICK_SECS);
         false
+    }
+
+    /// Reads the machine's figures now, whatever the last reading was.
+    fn read_system_now(&mut self) {
+        self.system_read_ms = now_ms();
+        run_command(
+            &["sh", "-c", SYSTEM_SCRIPT],
+            BTreeMap::from([("system".to_owned(), String::new())]),
+        );
     }
 
     /// Reads the usage file again, at most every USAGE_SECS seconds, with the machine's UTC
@@ -1050,9 +1169,17 @@ cat "$f" 2>/dev/null"#;
 
     /// The bottom of the sidebar: a rule, then Claude's usage and the machine, each a title
     /// right above its bars and a blank line after them. Empty while neither has been read.
-    fn bottom_lines(&self, width: usize) -> (Vec<(String, usize)>, std::ops::Range<usize>) {
+    fn bottom_lines(
+        &self,
+        width: usize,
+    ) -> (
+        Vec<(String, usize)>,
+        std::ops::Range<usize>,
+        std::ops::Range<usize>,
+    ) {
         let mut lines = vec![];
         let mut usage_rows = 0..0;
+        let mut system_rows = 0..0;
         let now = (now_ms() / 1000) as i64;
         let extra = self
             .extra
@@ -1195,6 +1322,7 @@ cat "$f" 2>/dev/null"#;
                     let colour = if stall >= STALL_ALARM { RED } else { AMBER };
                     (format!("{} {stall:.0}%", self.slow_label), colour)
                 });
+            let system_start = lines.len();
             lines.push(section_title(&self.system_title, slow, width));
             for meter in system_meters(&system) {
                 let share = format!("{:.0}%", meter.share.min(999.0));
@@ -1206,6 +1334,7 @@ cat "$f" 2>/dev/null"#;
                     width,
                 ));
             }
+            system_rows = system_start..lines.len();
             lines.push((String::new(), 0));
         }
         if !lines.is_empty() {
@@ -1213,8 +1342,9 @@ cat "$f" 2>/dev/null"#;
             lines.insert(0, (rule, width));
             // The rule went in above everything.
             usage_rows = usage_rows.start + 1..usage_rows.end + 1;
+            system_rows = system_rows.start + 1..system_rows.end + 1;
         }
-        (lines, usage_rows)
+        (lines, usage_rows, system_rows)
     }
 
     /// Every agent in the order the tree draws them, so a row's index is its place here.
