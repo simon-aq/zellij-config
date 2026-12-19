@@ -348,20 +348,30 @@ fn rate_line(label: &str, rate: &str, width: usize) -> (String, usize) {
     )
 }
 
-/// What is left and what was spent, side by side with a slash: `left $7,07 / $42,93`.
+/// What is left and what was spent, on the columns of the bars above: what is left ends where
+/// their shares end (under `12%`), what was spent starts where their figures start (under `2/7`).
 fn balance_line(
     left: &str,
     left_colour: (u8, u8, u8),
     spent: &str,
     width: usize,
 ) -> (String, usize) {
-    let used = 1 + 4 + 1 + text_width(left) + 3 + text_width(spent);
+    let left_cols = 1 + LABEL_COLS;
+    let pad = (DETAIL_COL - 2)
+        .saturating_sub(left_cols + text_width(left))
+        .max(1);
+    let gap = DETAIL_COL
+        .saturating_sub(left_cols + pad + text_width(left))
+        .max(1);
+    let used = left_cols + pad + text_width(left) + gap + text_width(spent);
     (
         format!(
-            " {}left{RESET} {BOLD}{}{RESET} {}/{RESET} {}{RESET}",
+            " {}{:<LABEL_COLS$}{RESET}{}{BOLD}{}{RESET}{}{}{RESET}",
             fg(DIM),
+            "left",
+            " ".repeat(pad),
             figure(left, left_colour),
-            fg(DIM),
+            " ".repeat(gap),
             figure(spent, RESET_TIME),
         ),
         used.min(width),
