@@ -125,7 +125,7 @@ From the top: the spaces, each with its agents under it, then Claude's usage and
   (PSI `full avg10`, amber from 5%, red from 20%)
   Hovering or clicking these rows opens a framed popup right above them (same rules as the usage
   breakdown): every CPU's busy share as it is now (`c0`, `c1`...; more than fit are counted in a
-  last row) and the disks' read and write per second, refreshed every second while it is up. Rates
+  last row) and the disks' busy share (the share of the second in which a request was in flight, like `%util` of iostat: 100% means the disk never rested, not that its bandwidth is spent) with read and write per second, refreshed every second while it is up. Rates
   come from two readings of `/proc/stat` and `/proc/diskstats` (whole disks only, not partitions,
   device-mapper volumes or zram); until two exist it says `reading…`
 

@@ -1050,6 +1050,8 @@ pub struct Detail {
     pub cpus: Vec<(u64, u64)>,
     /// 512-byte sectors read and written, summed over the whole disks (not their partitions).
     pub sectors: Option<(u64, u64)>,
+    /// Per whole disk: milliseconds it has spent with a request in flight (`io_ticks`).
+    pub busy: Vec<(String, u64)>,
 }
 
 /// Whether a `/proc/diskstats` name is a whole disk: `sda`, `vdb`, `xvdc`, `nvme0n1`, `mmcblk0`,
@@ -1110,6 +1112,9 @@ pub fn parse_detail(text: &str) -> Option<Detail> {
             if let (Ok(read), Ok(written)) = (fields[5].parse::<u64>(), fields[9].parse::<u64>()) {
                 let (r, w) = sectors.unwrap_or((0, 0));
                 sectors = Some((r + read, w + written));
+                if let Some(ticks) = fields.get(12).and_then(|t| t.parse::<u64>().ok()) {
+                    detail.busy.push((fields[2].to_owned(), ticks));
+                }
             }
         }
     }
@@ -1124,6 +1129,9 @@ pub struct Rates {
     pub cpus: Vec<f64>,
     /// Bytes read and written per second by the disks.
     pub disk: Option<(f64, f64)>,
+    /// How much of the time the busiest disk had a request in flight, in percent: the `%util` of
+    /// iostat. 100 means it never rested, not that its bandwidth is spent.
+    pub busy: Option<f64>,
 }
 
 /// The rates between an earlier reading and a later one. None when they are under a fifth of a
@@ -1152,7 +1160,17 @@ pub fn detail_rates(before: &Detail, now: &Detail) -> Option<Rates> {
             w1.saturating_sub(w0) as f64 * 512.0 / seconds,
         )
     });
-    Some(Rates { cpus, disk })
+    let busy = before
+        .busy
+        .iter()
+        .filter_map(|(name, ticks0)| {
+            let ticks1 = now.busy.iter().find(|(n, _)| n == name)?.1;
+            Some((ticks1.saturating_sub(*ticks0) as f64 / (seconds * 10.0)).clamp(0.0, 100.0))
+        })
+        .fold(None, |best: Option<f64>, v| {
+            Some(best.map_or(v, |b| b.max(v)))
+        });
+    Some(Rates { cpus, disk, busy })
 }
 
 /// A transfer rate in decimal units: `0B/s`, `340k/s`, `1.2M/s`.
@@ -1798,10 +1816,10 @@ mod tests {
 cpu  400 0 100 4000 50 0 0 0 0 0
 cpu0 100 0 25 1000 10 0 0 0 0 0
 cpu1 300 0 75 3000 40 0 0 0 0 0
- 259       0 nvme0n1 100 0 2000 5 50 0 1000 7 0 0 0
+ 259       0 nvme0n1 100 0 2000 5 50 0 1000 7 0 500 0
  259       1 nvme0n1p1 90 0 1800 4 40 0 900 6 0 0 0
  253       0 dm-0 90 0 1800 4 40 0 900 6 0 0 0
-   8       0 sda 10 0 400 1 5 0 200 1 0 0 0
+   8       0 sda 10 0 400 1 5 0 200 1 0 100 0
 1000.50 7000.25
 ";
 
@@ -1812,6 +1830,10 @@ cpu1 300 0 75 3000 40 0 0 0 0 0
         assert_eq!(detail.cpus, vec![(125, 1135), (375, 3415)]);
         // nvme0n1 and sda count; the partition and the device-mapper volume do not.
         assert_eq!(detail.sectors, Some((2400, 1200)));
+        assert_eq!(
+            detail.busy,
+            vec![("nvme0n1".to_owned(), 500), ("sda".to_owned(), 100)]
+        );
         assert_eq!(parse_detail("8\n"), None);
     }
 
@@ -1822,10 +1844,13 @@ cpu1 300 0 75 3000 40 0 0 0 0 0
             uptime: 1002.5,
             cpus: vec![(125 + 100, 1135 + 200), (375, 3415 + 200)],
             sectors: Some((2400 + 2000, 1200 + 1000)),
+            busy: vec![("nvme0n1".to_owned(), 1500), ("sda".to_owned(), 150)],
         };
         let rates = detail_rates(&before, &after).unwrap();
         assert_eq!(rates.cpus, vec![50.0, 0.0]);
         assert_eq!(rates.disk, Some((512_000.0, 256_000.0)));
+        // nvme0n1 was busy 1000 ms of 2000 ms; sda 50 ms. The busiest counts.
+        assert_eq!(rates.busy, Some(50.0));
         assert_eq!(detail_rates(&before, &before), None, "no time between them");
         assert_eq!(rate_label(512_000.0), "512k/s");
         assert_eq!(rate_label(1_200_000.0), "1.2M/s");

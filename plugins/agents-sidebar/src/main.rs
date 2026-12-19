@@ -1007,7 +1007,9 @@ impl Sidebar {
             None => rows.push((format!(" {}reading…{RESET}", fg(DIM)), 9)),
             Some(rates) => {
                 // The frame's two edges, and for the disks a gap and two rows.
-                let fixed = 2 + if rates.disk.is_some() { 3 } else { 0 };
+                let fixed = 2
+                    + if rates.disk.is_some() { 3 } else { 0 }
+                    + usize::from(rates.busy.is_some());
                 let room = bottom.saturating_sub(fixed);
                 let shown = if rates.cpus.len() <= room {
                     rates.cpus.len()
@@ -1029,6 +1031,9 @@ impl Sidebar {
                 }
                 if let Some((read, written)) = rates.disk {
                     rows.push((String::new(), 0));
+                    if let Some(busy) = rates.busy {
+                        rows.push(bar_line("disk", busy, &format!("{busy:.0}%"), "", inner));
+                    }
                     rows.push(rate_line("disk read", &rate_label(read), inner));
                     rows.push(rate_line("disk write", &rate_label(written), inner));
                 }
