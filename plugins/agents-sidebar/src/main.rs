@@ -49,11 +49,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agents_core::{
     age, age_columns, clean_title, filled_blocks, group_by_session, layout_child, parse_argos,
-    parse_backup, parse_breakdown, parse_child_records, parse_extra_usage, parse_openrouter,
-    parse_system, parse_usage, parse_utc_offset, reset_label, short_stamp, sort, status_note,
-    system_meters, tab_name_from_title, text_width, time_left, tokens_label, truncate, Agent,
-    BackupBucket, Breakdown, ChildRecord, ExtraUsage, OpenRouterCredits, State, System, Usage,
-    ARGOS_SCRIPT, SPINNER, SYSTEM_SCRIPT,
+    parse_backup, parse_breakdown, parse_child_records, parse_extra_usage, parse_mirror_backup,
+    parse_openrouter, parse_system, parse_usage, parse_utc_offset, reset_label, short_stamp,
+    size_label, sort, status_note, system_meters, tab_name_from_title, text_width, time_left,
+    tokens_label, truncate, Agent, BackupBucket, Breakdown, ChildRecord, ExtraUsage, MirrorBackup,
+    OpenRouterCredits, State, System, Usage, ARGOS_SCRIPT, SPINNER, SYSTEM_SCRIPT,
 };
 use zellij_tile::prelude::*;
 
@@ -411,6 +411,8 @@ struct Sidebar {
     openrouter_file: String,
     /// The backup bucket's use against its cap as last read.
     backup: Option<BackupBucket>,
+    /// The copy of the backup on the workstation, from the same file.
+    mirror: Option<MirrorBackup>,
     backup_file: String,
     day_names: [String; 7],
     /// The machine's load as last read, and when.
@@ -605,9 +607,12 @@ impl ZellijPlugin for Sidebar {
                 changed
             }
             Event::RunCommandResult(_, stdout, _, context) if context.contains_key("backup") => {
-                let backup = parse_backup(&String::from_utf8_lossy(&stdout));
-                let changed = backup != self.backup;
+                let text = String::from_utf8_lossy(&stdout);
+                let backup = parse_backup(&text);
+                let mirror = parse_mirror_backup(&text);
+                let changed = backup != self.backup || mirror != self.mirror;
                 self.backup = backup;
+                self.mirror = mirror;
                 changed
             }
             Event::RunCommandResult(_, stdout, _, context) if context.contains_key("children") => {
@@ -1124,9 +1129,7 @@ cat "$f" 2>/dev/null"#;
             let old_hours = (now - backup.at) / 3600;
             let warning =
                 (old_hours >= BACKUP_STALE_HOURS).then(|| (format!("⚠ {old_hours}h"), RED));
-            lines.push(section_title("backup", warning, width));
-            let name = truncate(&backup.name, width.saturating_sub(1));
-            lines.push((format!(" {}{name}{RESET}", fg(DIM)), 1 + text_width(&name)));
+            lines.push(section_title("backblaze backup", warning, width));
             let share = format!("{:.0}%", backup.share().min(999.0));
             lines.push(bar_line(
                 "used",
@@ -1150,6 +1153,28 @@ cat "$f" 2>/dev/null"#;
                 None => ("none".to_owned(), "", RED_DIM),
             };
             lines.push(edge_aligned_line("last", &when, id, colour, width));
+            lines.push((String::new(), 0));
+        }
+        if let Some(mirror) = &self.mirror {
+            // The copy on the workstation: when its last run succeeded and the newest snapshot's
+            // id, then the repository's size. Red once the last run is older than a nightly run
+            // plus a day's slack (the workstation may simply have been off).
+            lines.push(section_title("wsl backup", None, width));
+            let colour = if now - mirror.last_at > BACKUP_LAST_SECS {
+                RED_DIM
+            } else {
+                DIM
+            };
+            lines.push(edge_aligned_line(
+                "last",
+                &short_stamp(mirror.last_at, self.utc_offset),
+                mirror.id.as_deref().unwrap_or(""),
+                colour,
+                width,
+            ));
+            if let Some(size) = mirror.size {
+                lines.push(edge_aligned_line("size", "", &size_label(size), DIM, width));
+            }
             lines.push((String::new(), 0));
         }
         if let Some(since) = self.argos_since {

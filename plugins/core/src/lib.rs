@@ -806,6 +806,40 @@ pub fn parse_backup(json: &str) -> Option<BackupBucket> {
     })
 }
 
+/// The backup copy kept on the workstation, as the same fetcher file reports it under "wsl": when
+/// the last run succeeded, the id of its newest snapshot and the repository's size in bytes. The
+/// last two are missing while the workstation was off when the fetcher looked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MirrorBackup {
+    pub last_at: i64,
+    pub id: Option<String>,
+    pub size: Option<u64>,
+}
+
+/// Reads the "wsl" part of the fetcher's file: `{"wsl": {"last_at": 1797681875, "last_id":
+/// "06405454", "size_bytes": 3100000000}}`. None without a last success time.
+pub fn parse_mirror_backup(json: &str) -> Option<MirrorBackup> {
+    let value: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
+    let wsl = &value["wsl"];
+    Some(MirrorBackup {
+        last_at: wsl["last_at"].as_i64()?,
+        id: wsl["last_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned),
+        size: wsl["size_bytes"].as_u64(),
+    })
+}
+
+/// A size in bytes as decimal gigabytes with one decimal, `3.1G`, or megabytes under a gigabyte.
+pub fn size_label(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.1}G", bytes as f64 / 1e9)
+    } else {
+        format!("{:.0}M", bytes as f64 / 1e6)
+    }
+}
+
 /// A moment as local month-day and time, `12-03 02:03`, so a date reads the same wherever the
 /// sidebar runs. `utc_offset` in seconds.
 pub fn short_stamp(at: i64, utc_offset: i64) -> String {
@@ -1613,6 +1647,21 @@ mod tests {
         assert_eq!(parse_backup(&json.replace("10000000000", "0")), None);
         assert_eq!(parse_backup(&json.replace("offsite", "")), None);
         assert_eq!(parse_backup(""), None);
+    }
+
+    #[test]
+    fn the_workstation_copy_reads_from_the_same_file() {
+        let json = r#"{"at":1,"wsl":{"last_at":1797681875,"last_id":"06405454","size_bytes":3100000000}}"#;
+        let copy = parse_mirror_backup(json).unwrap();
+        assert_eq!(copy.last_at, 1797681875);
+        assert_eq!(copy.id.as_deref(), Some("06405454"));
+        assert_eq!(copy.size.map(size_label).as_deref(), Some("3.1G"));
+        let off = r#"{"wsl":{"last_at":1797681875}}"#;
+        let copy = parse_mirror_backup(off).unwrap();
+        assert_eq!((copy.id, copy.size), (None, None));
+        assert_eq!(parse_mirror_backup(r#"{"wsl":{}}"#), None);
+        assert_eq!(parse_mirror_backup(r#"{"backup":{}}"#), None);
+        assert_eq!(size_label(480_000_000), "480M");
     }
 
     #[test]

@@ -103,7 +103,7 @@ From the top: the spaces, each with its agents under it, then Claude's usage and
   side by side (`left $9,78 / $41,22`; the left in red under $5), read from `~/.claude/cache/openrouter-credits.json` (`{"at": <unix s>,
   "openrouter": {"total_credits": 50, "total_usage": 41.22}}`, as OpenRouter's credits endpoint
   gives it); same six-hour staleness
-- **backup**: a storage bucket's name, and below it a block bar of what it holds against its cap
+- **backblaze backup**: the title, and below it a block bar of what the storage bucket holds against its cap
   (`used ▮▮▮▮▮▮▮▮▮▮ 103% 10.3/10G`; green, amber from 60%, red from 90%, past 100% when the cap
   is exceeded, which is when a provider refuses uploads), and under it `last 12-03 02:03 1a2bd37b`:
   when the newest backup was saved and its snapshot id, red once it is over 48 hours old or when
@@ -114,6 +114,10 @@ From the top: the spaces, each with its agents under it, then Claude's usage and
   cap is whatever your provider's billing page says, since most providers do not expose it by
   API. Never hidden for being old: after three hours the title shows `⚠ Nh` in red, because a
   bucket nobody can read any more is the case this section is for
+- **wsl backup**: the copy of the backup kept on the workstation: `last 12-19 15:04 9ade464b` (when its
+  last run succeeded and its newest snapshot's id; red after 48 hours) and `size 3.3G`. Read from the
+  same file, under `"wsl": {"last_at": <unix s>, "last_id": "9ade464b", "size_bytes": 3296270337}`;
+  the id and size are missing while the workstation was off when the fetcher looked
 - **machine**: cpu (one-minute load against the CPUs), ram, swap and the root disk as the
   same blocks, and `slow N%` by the title while every task waits on memory or the disk
   (PSI `full avg10`, amber from 5%, red from 20%)
