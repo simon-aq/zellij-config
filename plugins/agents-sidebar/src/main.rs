@@ -106,17 +106,22 @@ const POPUP_LINGER_MS: u64 = 2000;
 const EDGE: &str = "│";
 const EDGE_COLOUR: (u8, u8, u8) = (69, 71, 90);
 
-/// A section's title, dim, with an optional warning right-aligned on the same line.
+/// Where a bar's share ends (leading space, label, space, ten blocks, space, share of 4 columns).
+const SHARE_END: usize = 1 + LABEL_COLS + 1 + 10 + 1 + 4;
+
+/// A section's title, dim, with an optional warning on the same line, ending on the column where
+/// the bars below end their share (`36%` over `26%`), so the two line up.
 fn section_title(
     title: &str,
     warning: Option<(String, (u8, u8, u8))>,
     width: usize,
 ) -> (String, usize) {
+    let width = width.min(SHARE_END);
     let used = 1 + text_width(title);
     let Some((warning, colour)) = warning else {
         return (format!(" {}{title}{RESET}", fg(DIM)), used);
     };
-    let pad = width.saturating_sub(used + text_width(&warning) + 1).max(1);
+    let pad = width.saturating_sub(used + text_width(&warning)).max(1);
     (
         format!(
             " {}{title}{RESET}{}{}{BOLD}{warning}{RESET}",
