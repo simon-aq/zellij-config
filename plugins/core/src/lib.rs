@@ -898,6 +898,19 @@ pub fn filled_blocks(used: f64) -> usize {
     }
 }
 
+/// Where an even pace puts the seven-day limit when day `day` (1 to 7) of its week begins: a
+/// seventh for each day already over. `28.6` on day 3.
+pub fn week_pace(day: u32) -> f64 {
+    100.0 / 7.0 * f64::from(day.clamp(1, 7) - 1)
+}
+
+/// What the days already over left unspent, as a percentage of one day's share: the week at 24%
+/// on day 3 is 4.6 points under its pace of 28.6, a third of a day (`32.0`). 0 when the week is
+/// at or over its pace.
+pub fn spare_share(week_used: f64, day: u32) -> f64 {
+    (week_pace(day) - week_used).max(0.0) / (100.0 / 7.0) * 100.0
+}
+
 /// A UTC offset as `date +%z` prints it (`+0100`, `-0530`), in seconds.
 pub fn parse_utc_offset(text: &str) -> Option<i64> {
     let text = text.trim();
@@ -1892,6 +1905,15 @@ cpu1 300 0 75 3000 40 0 0 0 0 0
         assert_eq!(money(12000, 2, "€"), "€120");
         assert_eq!(money(42, 0, "¥"), "¥42");
         assert_eq!(currency_symbol("CHF"), "CHF ");
+    }
+
+    #[test]
+    fn unspent_days_show_as_spare_share() {
+        assert_eq!(week_pace(1), 0.0);
+        assert_eq!(week_pace(3).round(), 29.0);
+        assert_eq!(spare_share(24.0, 3).round(), 32.0);
+        assert_eq!(spare_share(40.0, 3), 0.0);
+        assert_eq!(spare_share(0.0, 1), 0.0);
     }
 
     #[test]

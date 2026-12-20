@@ -47,10 +47,10 @@ use agents_core::{
     age, age_columns, clean_title, detail_rates, filled_blocks, group_by_session, layout_child,
     parse_argos, parse_backup, parse_breakdown, parse_child_records, parse_detail,
     parse_extra_usage, parse_mirror_backup, parse_openrouter, parse_system, parse_usage,
-    parse_utc_offset, rate_label, reset_label, short_stamp, size_label, sort, status_note,
-    system_meters, tab_name_from_title, text_width, time_left, tokens_label, truncate, Agent,
-    BackupBucket, Breakdown, ChildRecord, Detail, ExtraUsage, MirrorBackup, OpenRouterCredits,
-    Rates, State, System, Usage, ARGOS_SCRIPT, SPINNER, SYSTEM_SCRIPT,
+    parse_utc_offset, rate_label, reset_label, short_stamp, size_label, sort, spare_share,
+    status_note, system_meters, tab_name_from_title, text_width, time_left, tokens_label, truncate,
+    week_pace, Agent, BackupBucket, Breakdown, ChildRecord, Detail, ExtraUsage, MirrorBackup,
+    OpenRouterCredits, Rates, State, System, Usage, ARGOS_SCRIPT, SPINNER, SYSTEM_SCRIPT,
 };
 use zellij_tile::prelude::*;
 
@@ -161,10 +161,28 @@ fn figure(text: &str, number: (u8, u8, u8)) -> String {
 }
 
 fn bar_line(label: &str, used: f64, share: &str, detail: &str, width: usize) -> (String, usize) {
+    paced_bar_line(label, used, share, detail, None, None, width)
+}
+
+/// A bar line that can also show a pace: with `pace` (a percentage on the same scale as `used`)
+/// the blocks between what is used and the pace are drawn hollow and green, and the share turns
+/// green while it is under the pace: room that is free to spend. `extra` is one more figure
+/// after the detail, in its own colour.
+fn paced_bar_line(
+    label: &str,
+    used: f64,
+    share: &str,
+    detail: &str,
+    extra: Option<(&str, (u8, u8, u8))>,
+    pace: Option<f64>,
+    width: usize,
+) -> (String, usize) {
     let filled = filled_blocks(used);
+    let room = pace.map_or(0, filled_blocks);
     let blocks: String = (1..=10)
         .map(|i| {
             let colour = match i {
+                _ if i > filled && i <= room => return format!("{}▯", fg(GREEN)),
                 _ if i > filled => UNUSED,
                 1..=5 => GREEN,
                 6..=8 => AMBER,
@@ -174,14 +192,26 @@ fn bar_line(label: &str, used: f64, share: &str, detail: &str, width: usize) -> 
         })
         .collect();
     let share_colour = match used {
+        u if pace.is_some_and(|p| u < p) => GREEN,
         u if u >= 80.0 => RED,
         u if u >= 50.0 => AMBER,
         _ => TAB,
     };
-    let used_cols = 1 + LABEL_COLS + 1 + 10 + 1 + text_width(share).max(4) + 2 + text_width(detail);
+    let used_cols = 1
+        + LABEL_COLS
+        + 1
+        + 10
+        + 1
+        + text_width(share).max(4)
+        + 2
+        + text_width(detail)
+        + extra.map_or(0, |(text, _)| 1 + text_width(text));
+    let extra = extra
+        .map(|(text, colour)| format!(" {}", figure(text, colour)))
+        .unwrap_or_default();
     (
         format!(
-            " {}{label:<LABEL_COLS$}{RESET} {blocks}{RESET} {BOLD}{}{RESET}  {}{RESET}",
+            " {}{label:<LABEL_COLS$}{RESET} {blocks}{RESET} {BOLD}{}{RESET}  {}{extra}{RESET}",
             fg(DIM),
             figure(&format!("{share:>4}"), share_colour),
             figure(detail, RESET_TIME),
@@ -1189,6 +1219,21 @@ cat "$f" 2>/dev/null"#;
             let usage_start = lines.len();
             lines.push(section_title(&self.usage_title, None, width));
             let usage = self.usage.unwrap_or_default();
+            let daily = self
+                .breakdown
+                .as_ref()
+                .filter(|b| now - b.at < BREAKDOWN_STALE_SECS)
+                .and_then(|b| b.daily);
+            // Where an even pace puts the week by the start of today, and what of it is unspent.
+            let week_used = usage
+                .seven_day
+                .filter(|limit| limit.resets_at > now)
+                .map(|limit| limit.used);
+            let pace = daily.zip(week_used).map(|(d, _)| week_pace(d.day));
+            let spare = daily
+                .zip(week_used)
+                .map(|(d, used)| spare_share(used, d.day))
+                .filter(|spare| *spare >= 0.5);
             for (label, limit) in [("5h", usage.five_hour), ("7d", usage.seven_day)] {
                 let Some(limit) = limit else { continue };
                 // A window that has already reset says nothing about now.
@@ -1206,19 +1251,40 @@ cat "$f" 2>/dev/null"#;
                 } else {
                     reset_label(limit.resets_at, now, self.utc_offset, &self.day_names)
                 };
-                lines.push(bar_line(label, used, &share, &reset, width));
+                // The week also shows the even pace it is measured against, green while under it.
+                match pace.filter(|_| label == "7d" && current) {
+                    Some(pace) => {
+                        let target = format!("→{pace:.0}%");
+                        let colour = if used < pace { GREEN } else { DIM };
+                        lines.push(paced_bar_line(
+                            label,
+                            used,
+                            &share,
+                            &reset,
+                            Some((&target, colour)),
+                            Some(pace),
+                            width,
+                        ));
+                    }
+                    None => lines.push(bar_line(label, used, &share, &reset, width)),
+                }
             }
             // Today's share of the week: the seven-day limit divided evenly, as a pace. It goes
-            // past 100% (full bar, red) and never blocks anything.
-            if let Some(daily) = self
-                .breakdown
-                .as_ref()
-                .filter(|b| now - b.at < BREAKDOWN_STALE_SECS)
-                .and_then(|b| b.daily)
-            {
+            // past 100% (full bar, red) and never blocks anything. What earlier days left unspent
+            // follows in green, in the same unit: `+32%` is a third of a day's share to spare.
+            if let Some(daily) = daily {
                 let share = format!("{:.0}%", daily.pct);
                 let detail = format!("{}/7{}", daily.day, if daily.partial { " ~" } else { "" });
-                lines.push(bar_line("1d", daily.pct, &share, &detail, width));
+                let bonus = spare.map(|spare| format!("+{spare:.0}%"));
+                lines.push(paced_bar_line(
+                    "1d",
+                    daily.pct,
+                    &share,
+                    &detail,
+                    bonus.as_deref().map(|text| (text, GREEN)),
+                    None,
+                    width,
+                ));
             }
             if let Some(extra) = extra {
                 // Counters, not bars: what is left only goes down, and what was spent only up.
