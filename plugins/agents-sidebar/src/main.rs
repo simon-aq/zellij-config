@@ -161,28 +161,25 @@ fn figure(text: &str, number: (u8, u8, u8)) -> String {
 }
 
 fn bar_line(label: &str, used: f64, share: &str, detail: &str, width: usize) -> (String, usize) {
-    paced_bar_line(label, used, share, detail, None, None, width)
+    paced_bar_line(label, used, share, detail, None, width)
 }
 
-/// A bar line that can also show a pace: with `pace` (a percentage on the same scale as `used`)
-/// the blocks between what is used and the pace are drawn hollow and green, and the share turns
-/// green while it is under the pace: room that is free to spend. `extra` is one more figure
-/// after the detail, in its own colour.
+/// A bar line whose share can be set against a second figure: `25/29%` (the week against its even
+/// pace) or `0/+25%` (the day, and what earlier days left to spare). The share keeps its column
+/// and its colour, a dim slash takes the place of its percent sign, and `against` follows in one
+/// colour of its own, in the columns kept free before the detail.
 fn paced_bar_line(
     label: &str,
     used: f64,
     share: &str,
     detail: &str,
-    extra: Option<(&str, (u8, u8, u8))>,
-    pace: Option<f64>,
+    against: Option<(&str, (u8, u8, u8))>,
     width: usize,
 ) -> (String, usize) {
     let filled = filled_blocks(used);
-    let room = pace.map_or(0, filled_blocks);
     let blocks: String = (1..=10)
         .map(|i| {
             let colour = match i {
-                _ if i > filled && i <= room => return format!("{}▯", fg(GREEN)),
                 _ if i > filled => UNUSED,
                 1..=5 => GREEN,
                 6..=8 => AMBER,
@@ -192,36 +189,47 @@ fn paced_bar_line(
         })
         .collect();
     let share_colour = match used {
-        u if pace.is_some_and(|p| u < p) => GREEN,
         u if u >= 80.0 => RED,
         u if u >= 50.0 => AMBER,
         _ => TAB,
     };
-    let mut used_cols =
-        1 + LABEL_COLS + 1 + 10 + 1 + text_width(share).max(4) + 2 + text_width(detail);
-    // The extra figure ends on the pane's right edge, so it reads down one column on every line
-    // that has one; it is left out when the line has no room for it and a space before it.
-    let extra = extra
-        .filter(|(text, _)| used_cols + 1 + text_width(text) <= width)
-        .map(|(text, colour)| {
-            let pad = width - used_cols - text_width(text);
-            used_cols = width;
-            format!("{}{}", " ".repeat(pad), figure(text, colour))
-        })
+    let share = match against {
+        Some(_) => format!("{}/", share.trim_end_matches('%')),
+        None => share.to_owned(),
+    };
+    let against_cols = against.map_or(0, |(text, _)| text_width(text));
+    let against = against
+        .map(|(text, colour)| format!("{}{text}", fg(colour)))
         .unwrap_or_default();
+    // The detail starts on its column; a second figure wider than its columns pushes it.
+    let (gap, used_cols) = if detail.is_empty() {
+        (
+            0,
+            SHARE_END.max(1 + LABEL_COLS + 1 + 10 + 1 + text_width(&share)) + against_cols,
+        )
+    } else {
+        let gap = (AGAINST_COLS + 1).saturating_sub(against_cols).max(1);
+        let start = 1 + LABEL_COLS + 1 + 10 + 1 + text_width(&share).max(4) + against_cols + gap;
+        (gap, start + text_width(detail))
+    };
     (
         format!(
-            " {}{label:<LABEL_COLS$}{RESET} {blocks}{RESET} {BOLD}{}{RESET}  {}{extra}{RESET}",
+            " {}{label:<LABEL_COLS$}{RESET} {blocks}{RESET} {BOLD}{}{against}{RESET}{}{}{RESET}",
             fg(DIM),
             figure(&format!("{share:>4}"), share_colour),
+            " ".repeat(gap),
             figure(detail, RESET_TIME),
         ),
         used_cols.min(width),
     )
 }
 
-/// The column where a bar line's detail text starts (`4h 55m`, `07:00`): label, bar, share.
-const DETAIL_COL: usize = 1 + LABEL_COLS + 1 + 10 + 1 + 4 + 2;
+/// The columns kept after a share for a figure it is set against (`29%`, `+25%`).
+const AGAINST_COLS: usize = 4;
+
+/// The column where a bar line's detail text starts (`4h 55m`, `07:00`): label, bar, share, the
+/// columns of a second figure and a space.
+const DETAIL_COL: usize = SHARE_END + AGAINST_COLS + 1;
 
 /// A line under a bar: the label, then `when` ending on the bar lines' share column (the edge of
 /// `103%`) and `detail` starting on their detail column (`10.3/10G`), so both read down the same
@@ -234,8 +242,7 @@ fn edge_aligned_line(
     width: usize,
 ) -> (String, usize) {
     let left_cols = 1 + LABEL_COLS;
-    let share_end = DETAIL_COL - 2;
-    let pad = share_end
+    let pad = SHARE_END
         .saturating_sub(left_cols + text_width(when))
         .max(1);
     let gap = DETAIL_COL
@@ -385,7 +392,7 @@ fn balance_line(
     width: usize,
 ) -> (String, usize) {
     let left_cols = 1 + LABEL_COLS;
-    let pad = (DETAIL_COL - 2)
+    let pad = SHARE_END
         .saturating_sub(left_cols + text_width(left))
         .max(1);
     let gap = DETAIL_COL
@@ -1251,7 +1258,8 @@ cat "$f" 2>/dev/null"#;
                 } else {
                     reset_label(limit.resets_at, now, self.utc_offset, &self.day_names)
                 };
-                // The week also shows the even pace it is measured against, green while under it.
+                // The week is set against the even pace it is measured by (`25/29%`), which is
+                // green while the week is under it.
                 match pace.filter(|_| label == "7d" && current) {
                     Some(pace) => {
                         let target = format!("{pace:.0}%");
@@ -1262,7 +1270,6 @@ cat "$f" 2>/dev/null"#;
                             &share,
                             &reset,
                             Some((&target, colour)),
-                            Some(pace),
                             width,
                         ));
                     }
@@ -1271,7 +1278,8 @@ cat "$f" 2>/dev/null"#;
             }
             // Today's share of the week: the seven-day limit divided evenly, as a pace. It goes
             // past 100% (full bar, red) and never blocks anything. What earlier days left unspent
-            // follows in green, in the same unit: `+32%` is a third of a day's share to spare.
+            // follows in green, in the same unit (`0/+32%` is a third of a day's share to spare),
+            // shrinks as it is spent and is gone once the day's own share starts to count.
             if let Some(daily) = daily {
                 let share = format!("{:.0}%", daily.pct);
                 let detail = format!("{}/7{}", daily.day, if daily.partial { " ~" } else { "" });
@@ -1282,7 +1290,6 @@ cat "$f" 2>/dev/null"#;
                     &share,
                     &detail,
                     bonus.as_deref().map(|text| (text, GREEN)),
-                    None,
                     width,
                 ));
             }
@@ -1598,35 +1605,34 @@ mod tests {
     }
 
     #[test]
-    fn extra_figures_end_on_the_right_edge_and_never_overflow() {
-        let width = DETAIL_COL + 13;
-        let (week, week_cols) = paced_bar_line(
-            "7d",
-            25.0,
-            "25%",
-            "07:00 Fri",
-            Some(("29%", GREEN)),
-            Some(28.6),
-            width,
+    fn a_share_set_against_a_figure_keeps_the_grid_and_fits_the_sidebar() {
+        // The sidebar is 36 columns, the last one its edge line.
+        let width = 35;
+        let lines = [
+            bar_line("5h", 18.0, "18%", "1h 43m", width),
+            paced_bar_line("7d", 25.0, "25%", "07:00 Fri", Some(("29%", GREEN)), width),
+            paced_bar_line("1d", 0.0, "0%", "3/7", Some(("+25%", GREEN)), width),
+            bar_line("1d", 130.0, "130%", "3/7", width),
+        ];
+        let plain: Vec<String> = lines.iter().map(|(line, _)| plain(line)).collect();
+        println!("{}", plain.join("\n"));
+        assert_eq!(
+            plain[0],
+            " 5h   ▮▮▯▯▯▯▯▯▯▯  18%     1h 43m".replace('▯', "▮")
         );
-        let (day, day_cols) =
-            paced_bar_line("1d", 0.0, "0%", "3/7", Some(("+25%", GREEN)), None, width);
-        assert_eq!((week_cols, day_cols), (width, width));
-        assert_eq!(text_width(&plain(&week)), width);
-        assert_eq!(text_width(&plain(&day)), width);
-        assert!(plain(&week).ends_with("07:00 Fri 29%"));
-        assert!(plain(&day).ends_with("3/7      +25%"));
-        // No room for the figure and a space before it: the line stays as it was without it.
-        let (tight, cols) = paced_bar_line(
-            "7d",
-            25.0,
-            "25%",
-            "07:00 Fri",
-            Some(("29%", GREEN)),
-            None,
-            width - 1,
+        assert_eq!(
+            plain[1],
+            " 7d   ▮▮▮▯▯▯▯▯▯▯  25/29%  07:00 Fri".replace('▯', "▮")
         );
-        assert!(plain(&tight).ends_with("07:00 Fri"));
-        assert_eq!(cols, width - 4);
+        assert_eq!(plain[2], " 1d   ▯▯▯▯▯▯▯▯▯▯   0/+25% 3/7".replace('▯', "▮"));
+        assert_eq!(plain[3], " 1d   ▮▮▮▮▮▮▮▮▮▮ 130%     3/7");
+        for ((_, cols), text) in lines.iter().zip(&plain) {
+            assert_eq!(*cols, text_width(text));
+            assert!(*cols <= width);
+            // Every detail starts on the same column.
+            assert!(text_width(text) > DETAIL_COL);
+            assert_eq!(text.chars().nth(DETAIL_COL - 1), Some(' '));
+            assert_ne!(text.chars().nth(DETAIL_COL), Some(' '));
+        }
     }
 }
