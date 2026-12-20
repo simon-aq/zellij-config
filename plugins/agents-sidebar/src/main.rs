@@ -41,6 +41,7 @@
 //!   extra_file  "/path/extra.json"  the credits file (default ~/.claude/cache/extra-usage.json)
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agents_core::{
@@ -107,9 +108,6 @@ const POPUP_TICK_SECS: f64 = 1.37;
 const EDGE: &str = "│";
 const EDGE_COLOUR: (u8, u8, u8) = (69, 71, 90);
 
-/// Where a bar's share ends (leading space, label, space, ten blocks, space, share of 4 columns).
-const SHARE_END: usize = 1 + LABEL_COLS + 1 + 10 + 1 + 4;
-
 /// A section's title, dim, with an optional warning on the same line, ending on the column where
 /// the bars below end their share (`36%` over `26%`), so the two line up.
 fn section_title(
@@ -117,7 +115,7 @@ fn section_title(
     warning: Option<(String, (u8, u8, u8))>,
     width: usize,
 ) -> (String, usize) {
-    let width = width.min(SHARE_END);
+    let width = width.min(share_end());
     let used = 1 + text_width(title);
     let Some((warning, colour)) = warning else {
         return (format!(" {}{title}{RESET}", fg(DIM)), used);
@@ -193,43 +191,69 @@ fn paced_bar_line(
         u if u >= 50.0 => AMBER,
         _ => TAB,
     };
-    let share = match against {
-        Some(_) => format!("{}/", share.trim_end_matches('%')),
-        None => share.to_owned(),
+    // Set against a second figure only where the pane has the columns for it.
+    let against = against.filter(|_| WIDE.load(Ordering::Relaxed));
+    let (share, share_cols) = match against {
+        Some((text, colour)) => {
+            let number = share.trim_end_matches('%');
+            (
+                format!(
+                    "{}{}/{}{text}",
+                    figure(number, share_colour),
+                    fg(DIM),
+                    fg(colour)
+                ),
+                text_width(number) + 1 + text_width(text),
+            )
+        }
+        None => (figure(share, share_colour), text_width(share)),
     };
-    let against_cols = against.map_or(0, |(text, _)| text_width(text));
-    let against = against
-        .map(|(text, colour)| format!("{}{text}", fg(colour)))
-        .unwrap_or_default();
-    // The detail starts on its column; a second figure wider than its columns pushes it.
-    let (gap, used_cols) = if detail.is_empty() {
-        (
-            0,
-            SHARE_END.max(1 + LABEL_COLS + 1 + 10 + 1 + text_width(&share)) + against_cols,
-        )
+    // Every share ends on one column, whatever it holds: `21%` over `25/29%` over `0/+25%`.
+    let pad = share_columns().saturating_sub(share_cols);
+    let share_end = share_end().max(1 + LABEL_COLS + 1 + 10 + 1 + share_cols);
+    let used_cols = if detail.is_empty() {
+        share_end
     } else {
-        let gap = (AGAINST_COLS + 1).saturating_sub(against_cols).max(1);
-        let start = 1 + LABEL_COLS + 1 + 10 + 1 + text_width(&share).max(4) + against_cols + gap;
-        (gap, start + text_width(detail))
+        share_end + 2 + text_width(detail)
     };
     (
         format!(
-            " {}{label:<LABEL_COLS$}{RESET} {blocks}{RESET} {BOLD}{}{against}{RESET}{}{}{RESET}",
+            " {}{label:<LABEL_COLS$}{RESET} {blocks}{RESET} {}{BOLD}{share}{RESET}  {}{RESET}",
             fg(DIM),
-            figure(&format!("{share:>4}"), share_colour),
-            " ".repeat(gap),
+            " ".repeat(pad),
             figure(detail, RESET_TIME),
         ),
         used_cols.min(width),
     )
 }
 
-/// The columns kept after a share for a figure it is set against (`29%`, `+25%`).
-const AGAINST_COLS: usize = 4;
+/// Whether the pane is wide enough for the wide grid: a share column that holds a share set
+/// against a second figure (`25/29%`, `0/+100%`), and after it the longest detail (`12-20 03:01`).
+/// A narrower pane (a session started from a layout with the old width) keeps the old grid, with
+/// plain shares.
+static WIDE: AtomicBool = AtomicBool::new(false);
 
-/// The column where a bar line's detail text starts (`4h 55m`, `07:00`): label, bar, share, the
-/// columns of a second figure and a space.
-const DETAIL_COL: usize = SHARE_END + AGAINST_COLS + 1;
+/// The least width for the wide grid: its detail column and an eleven-column detail.
+const WIDE_WIDTH: usize = 1 + LABEL_COLS + 1 + 10 + 1 + 7 + 2 + 11;
+
+/// The columns of a bar's share.
+fn share_columns() -> usize {
+    if WIDE.load(Ordering::Relaxed) {
+        7
+    } else {
+        4
+    }
+}
+
+/// Where a bar's share ends (leading space, label, space, ten blocks, space, the share).
+fn share_end() -> usize {
+    1 + LABEL_COLS + 1 + 10 + 1 + share_columns()
+}
+
+/// The column where a bar line's detail text starts (`4h 55m`, `07:00`): two after the share.
+fn detail_col() -> usize {
+    share_end() + 2
+}
 
 /// A line under a bar: the label, then `when` ending on the bar lines' share column (the edge of
 /// `103%`) and `detail` starting on their detail column (`10.3/10G`), so both read down the same
@@ -242,10 +266,10 @@ fn edge_aligned_line(
     width: usize,
 ) -> (String, usize) {
     let left_cols = 1 + LABEL_COLS;
-    let pad = SHARE_END
+    let pad = share_end()
         .saturating_sub(left_cols + text_width(when))
         .max(1);
-    let gap = DETAIL_COL
+    let gap = detail_col()
         .saturating_sub(left_cols + pad + text_width(when))
         .max(1);
     let used = left_cols + pad + text_width(when) + gap + text_width(detail);
@@ -275,7 +299,7 @@ fn counter_line(left: Option<(&str, (u8, u8, u8))>, spent: &str, width: usize) -
         ),
         None => (String::new(), 0),
     };
-    let gap = DETAIL_COL.saturating_sub(left_cols).max(2);
+    let gap = detail_col().saturating_sub(left_cols).max(2);
     (
         format!(
             "{left_text}{}{}{RESET}",
@@ -368,7 +392,7 @@ fn framed(title: &str, rows: Vec<(String, usize)>, width: usize) -> Vec<(String,
 
 /// A figure with its label on the left and the figure ending on the bars' share column.
 fn rate_line(label: &str, rate: &str, width: usize) -> (String, usize) {
-    let pad = SHARE_END
+    let pad = share_end()
         .saturating_sub(1 + text_width(label) + text_width(rate))
         .max(1);
     let used = 1 + text_width(label) + pad + text_width(rate);
@@ -392,10 +416,10 @@ fn balance_line(
     width: usize,
 ) -> (String, usize) {
     let left_cols = 1 + LABEL_COLS;
-    let pad = SHARE_END
+    let pad = share_end()
         .saturating_sub(left_cols + text_width(left))
         .max(1);
-    let gap = DETAIL_COL
+    let gap = detail_col()
         .saturating_sub(left_cols + pad + text_width(left))
         .max(1);
     let used = left_cols + pad + text_width(left) + gap + text_width(spent);
@@ -759,6 +783,7 @@ impl ZellijPlugin for Sidebar {
         }
         // The last column is the edge line between the sidebar and the terminals.
         let width = cols.saturating_sub(1);
+        WIDE.store(width >= WIDE_WIDTH, Ordering::Relaxed);
         let mut lines: Vec<(String, usize)> = vec![];
         let mut targets: Vec<Target> = vec![];
         let title = |text: &str| (format!(" {}{text}{RESET}", fg(DIM)), 1 + text.len());
@@ -1605,34 +1630,44 @@ mod tests {
     }
 
     #[test]
-    fn a_share_set_against_a_figure_keeps_the_grid_and_fits_the_sidebar() {
-        // The sidebar is 36 columns, the last one its edge line.
-        let width = 35;
+    fn shares_end_on_one_column_and_details_start_on_one() {
+        // The sidebar is 39 columns, the last one its edge line.
+        let width = 38;
+        WIDE.store(width >= WIDE_WIDTH, Ordering::Relaxed);
         let lines = [
-            bar_line("5h", 18.0, "18%", "1h 43m", width),
+            bar_line("5h", 21.0, "21%", "1h 34m", width),
             paced_bar_line("7d", 25.0, "25%", "07:00 Fri", Some(("29%", GREEN)), width),
             paced_bar_line("1d", 0.0, "0%", "3/7", Some(("+25%", GREEN)), width),
+            paced_bar_line("1d", 0.0, "0%", "5/7", Some(("+100%", GREEN)), width),
             bar_line("1d", 130.0, "130%", "3/7", width),
+            edge_aligned_line("last", "4ca20d0f", "12-20 03:01", DIM, width),
+            balance_line("$1.21", RED, "$48.79", width),
         ];
-        let plain: Vec<String> = lines.iter().map(|(line, _)| plain(line)).collect();
-        println!("{}", plain.join("\n"));
-        assert_eq!(
-            plain[0],
-            " 5h   ▮▮▯▯▯▯▯▯▯▯  18%     1h 43m".replace('▯', "▮")
-        );
-        assert_eq!(
-            plain[1],
-            " 7d   ▮▮▮▯▯▯▯▯▯▯  25/29%  07:00 Fri".replace('▯', "▮")
-        );
-        assert_eq!(plain[2], " 1d   ▯▯▯▯▯▯▯▯▯▯   0/+25% 3/7".replace('▯', "▮"));
-        assert_eq!(plain[3], " 1d   ▮▮▮▮▮▮▮▮▮▮ 130%     3/7");
-        for ((_, cols), text) in lines.iter().zip(&plain) {
+        let shown: Vec<String> = lines.iter().map(|(line, _)| plain(line)).collect();
+        println!("{}", shown.join("\n"));
+        assert_eq!(shown[1], " 7d   ▮▮▮▮▮▮▮▮▮▮  25/29%  07:00 Fri");
+        assert_eq!(shown[2], " 1d   ▮▮▮▮▮▮▮▮▮▮  0/+25%  3/7");
+        for ((_, cols), text) in lines.iter().zip(&shown) {
+            let chars: Vec<char> = text.chars().collect();
             assert_eq!(*cols, text_width(text));
-            assert!(*cols <= width);
-            // Every detail starts on the same column.
-            assert!(text_width(text) > DETAIL_COL);
-            assert_eq!(text.chars().nth(DETAIL_COL - 1), Some(' '));
-            assert_ne!(text.chars().nth(DETAIL_COL), Some(' '));
+            assert!(*cols <= width, "{text}");
+            // The share ends on its column, two spaces follow, and the detail starts on its own.
+            assert_ne!(chars[share_end() - 1], ' ', "{text}");
+            assert_eq!(
+                (chars[share_end()], chars[share_end() + 1]),
+                (' ', ' '),
+                "{text}"
+            );
+            assert_ne!(chars[detail_col()], ' ', "{text}");
         }
+        // A pane of the old width keeps the old grid, with plain shares, and still fits.
+        let narrow = 35;
+        WIDE.store(narrow >= WIDE_WIDTH, Ordering::Relaxed);
+        let (week, _) =
+            paced_bar_line("7d", 25.0, "25%", "07:00 Fri", Some(("29%", GREEN)), narrow);
+        assert_eq!(plain(&week), " 7d   ▮▮▮▮▮▮▮▮▮▮  25%  07:00 Fri");
+        let (last, cols) = edge_aligned_line("last", "4ca20d0f", "12-20 03:01", DIM, narrow);
+        assert_eq!(plain(&last), " last        4ca20d0f  12-20 03:01");
+        assert!(cols <= narrow);
     }
 }
