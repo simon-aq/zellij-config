@@ -228,13 +228,13 @@ fn paced_bar_line(
 }
 
 /// Whether the pane is wide enough for the wide grid: a share column that holds a share set
-/// against a second figure (`25/29%`, `0/+100%`), and after it the longest detail (`12-20 03:01`).
-/// A narrower pane (a session started from a layout with the old width) keeps the old grid, with
-/// plain shares.
+/// against a second figure (`25/29%`, `0/+100%`), and after it the week's reset (`07:00 Fri`).
+/// The 36 columns of a session started from the old layout are enough: only a longer detail
+/// (`12-20 03:01`) loses its last word there. A narrower pane keeps the old grid, plain shares.
 static WIDE: AtomicBool = AtomicBool::new(false);
 
-/// The least width for the wide grid: its detail column and an eleven-column detail.
-const WIDE_WIDTH: usize = 1 + LABEL_COLS + 1 + 10 + 1 + 7 + 2 + 11;
+/// The least width for the wide grid: its detail column and a nine-column detail.
+const WIDE_WIDTH: usize = 1 + LABEL_COLS + 1 + 10 + 1 + 7 + 2 + 9;
 
 /// The columns of a bar's share.
 fn share_columns() -> usize {
@@ -272,6 +272,15 @@ fn edge_aligned_line(
     let gap = detail_col()
         .saturating_sub(left_cols + pad + text_width(when))
         .max(1);
+    // A detail too long for the pane loses its last words (the hour of `12-20 03:01`) instead of
+    // wrapping onto the next line.
+    let mut detail = detail;
+    while left_cols + pad + text_width(when) + gap + text_width(detail) > width {
+        match detail.rsplit_once(' ') {
+            Some((kept, _)) => detail = kept,
+            None => break,
+        }
+    }
     let used = left_cols + pad + text_width(when) + gap + text_width(detail);
     (
         format!(
@@ -1660,14 +1669,15 @@ mod tests {
             );
             assert_ne!(chars[detail_col()], ' ', "{text}");
         }
-        // A pane of the old width keeps the old grid, with plain shares, and still fits.
+        // A pane of the old width keeps the same grid; only the long detail loses its hour.
         let narrow = 35;
         WIDE.store(narrow >= WIDE_WIDTH, Ordering::Relaxed);
         let (week, _) =
             paced_bar_line("7d", 25.0, "25%", "07:00 Fri", Some(("29%", GREEN)), narrow);
-        assert_eq!(plain(&week), " 7d   ▮▮▮▮▮▮▮▮▮▮  25%  07:00 Fri");
+        assert_eq!(plain(&week), " 7d   ▮▮▮▮▮▮▮▮▮▮  25/29%  07:00 Fri");
+        assert_eq!(text_width(&plain(&week)), narrow);
         let (last, cols) = edge_aligned_line("last", "4ca20d0f", "12-20 03:01", DIM, narrow);
-        assert_eq!(plain(&last), " last        4ca20d0f  12-20 03:01");
+        assert_eq!(plain(&last), " last           4ca20d0f  12-20");
         assert!(cols <= narrow);
     }
 }
