@@ -216,12 +216,19 @@ fn paced_bar_line(
     } else {
         share_end + 2 + text_width(detail)
     };
+    // The two columns before the detail are drawn only with a detail: the width reported above
+    // does not count them, so a row with none (the CPU popup's) would overrun its frame by two
+    // and wrap its right border onto the next line.
+    let detail_text = if detail.is_empty() {
+        String::new()
+    } else {
+        format!("  {}{RESET}", figure(detail, RESET_TIME))
+    };
     (
         format!(
-            " {}{label:<LABEL_COLS$}{RESET} {blocks}{RESET} {}{BOLD}{share}{RESET}  {}{RESET}",
+            " {}{label:<LABEL_COLS$}{RESET} {blocks}{RESET} {}{BOLD}{share}{RESET}{detail_text}",
             fg(DIM),
             " ".repeat(pad),
-            figure(detail, RESET_TIME),
         ),
         used_cols.min(width),
     )
@@ -1679,5 +1686,18 @@ mod tests {
         let (last, cols) = edge_aligned_line("last", "4ca20d0f", "12-20 03:01", DIM, narrow);
         assert_eq!(plain(&last), " last           4ca20d0f  12-20");
         assert!(cols <= narrow);
+    }
+
+    #[test]
+    fn a_row_without_a_detail_is_as_wide_as_it_says() {
+        // The CPU popup's rows have no detail. Their reported width pads them to the frame, so a
+        // row wider than it says overruns the frame and wraps its right border (2026-12-20).
+        for width in [34, 36, 38] {
+            WIDE.store(width >= WIDE_WIDTH, Ordering::Relaxed);
+            let (line, cols) = bar_line("c0", 11.0, "11%", "", width);
+            let text = plain(&line);
+            assert_eq!(cols, text_width(&text), "{text}");
+            assert!(cols <= width, "{text}");
+        }
     }
 }
