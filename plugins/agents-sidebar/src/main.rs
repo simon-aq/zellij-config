@@ -16,7 +16,7 @@
 //!   until then for the five hours (`2h 05m`), the local hour and day for the week. Read every
 //!   20 seconds from a file a Claude Code statusline script writes (Claude Code gives the
 //!   limits to statusline scripts on subscription plans). Under them, the paid usage credits
-//!   ("extra usage") spent this month against their limit (`€13,72/€20`), from a file a
+//!   ("extra usage") spent this month against their limit (`€13.72/€20`), from a file a
 //!   fetcher writes from Claude's usage endpoint, left out while that file is missing or more
 //!   than six hours old. Where this week's usage went is a framed box drawn over the column while the mouse is on these rows (hover or click) or on the box, one row each (every Claude
 //!   model, then subagents and headless runs): share and tokens read and written (IN and OUT), from `claude-usage --summary`, refreshed at
@@ -34,13 +34,11 @@
 //!   working, done). Zellij does not share idle state across sessions.
 //!
 //! Configuration (in the layout, all optional):
-//!   now_label  "now"               text for "changed less than a minute ago"
 //!   host_label "my-server"         badge on the first row, level with the tabs, naming the
 //!                                  machine; the first row stays blank when unset
 //!   usage_file  "/path/limits.json" the usage file (default ~/.claude/cache/rate-limits.json)
 //!   usage_title "claude"            title of the usage section
 //!   extra_file  "/path/extra.json"  the credits file (default ~/.claude/cache/extra-usage.json)
-//!   day_names   "Sun Mon … Sat"     weekday names for a reset more than a day away
 
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -502,10 +500,8 @@ register_plugin!(Sidebar);
 impl ZellijPlugin for Sidebar {
     fn load(&mut self, configuration: BTreeMap<String, String>) {
         self.host_label = configuration.get("host_label").cloned().unwrap_or_default();
-        self.now_label = configuration
-            .get("now_label")
-            .cloned()
-            .unwrap_or_else(|| "now".to_owned());
+        // Fixed English, like system_title below: a layout cannot change them in a running plugin.
+        self.now_label = "now".to_owned();
         self.usage_file = configuration.get("usage_file").cloned().unwrap_or_default();
         self.extra_file = configuration.get("extra_file").cloned().unwrap_or_default();
         self.openrouter_file = configuration
@@ -525,13 +521,7 @@ impl ZellijPlugin for Sidebar {
         // old Spanish words in every session.
         self.system_title = "system".to_owned();
         self.slow_label = "slow".to_owned();
-        let days = configuration
-            .get("day_names")
-            .map(|d| d.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
-            .unwrap_or_default();
-        self.day_names = days.try_into().unwrap_or_else(|_| {
-            ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map(str::to_owned)
-        });
+        self.day_names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map(str::to_owned);
         request_permission(&[
             PermissionType::ReadApplicationState,
             PermissionType::ChangeApplicationState,

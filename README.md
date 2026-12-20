@@ -53,7 +53,7 @@ From the top: the spaces, each with its agents under it, then Claude's usage and
  claude
  5h   ▮▮▮▯▯▯▯▯▯▯  32%  2h 05m
  7d   ▮▯▯▯▯▯▯▯▯▯   4%  07:00 Fri
- left €16,27            €44,21
+ left €16.27            €44.21
                           IN   OUT
  opus 5.5         65%    77M  361k
  sonnet 5.5       34%    27M  130k
@@ -94,15 +94,15 @@ From the top: the spaces, each with its agents under it, then Claude's usage and
   the share used, and the time left (`2h 05m`) or the hour and day of the reset (`07:00 Fri`). Read from
   a file a Claude Code statusline script writes (default `~/.claude/cache/rate-limits.json`).
   Under them, two plain counters on one line (no bars: they only count one way) for the paid usage credits
-  ("extra usage"): `left`, what is left of the credits bought (`€16,27`, amber under €20, red
-  under €10), and the month's spend, bare, in the column of the bars' times (`€44,21`). Claude's usage endpoint gives
+  ("extra usage"): `left`, what is left of the credits bought (`€16.27`, amber under €20, red
+  under €10), and the month's spend, bare, in the column of the bars' times (`€44.21`). Claude's usage endpoint gives
   only the spend, so the fetcher counts `left` down from a figure set by hand
   (`extra-usage.sh --set-remaining 16.27`, again after buying more). Read from
   `~/.claude/cache/extra-usage.json` (`{"at": <unix s>, "extra_usage": {…}, "remaining":
   <minor units>}`), left out once that file is six hours old. The section is left out with
   neither file
 - **openrouter**: the pay-as-you-go balance on one line, what is left and what was spent,
-  side by side (`left $9,78 / $41,22`; the left in red under $5), read from `~/.claude/cache/openrouter-credits.json` (`{"at": <unix s>,
+  side by side (`left $9.78 / $41.22`; the left in red under $5), read from `~/.claude/cache/openrouter-credits.json` (`{"at": <unix s>,
   "openrouter": {"total_credits": 50, "total_usage": 41.22}}`, as OpenRouter's credits endpoint
   gives it); same six-hour staleness
 - **backblaze backup**: the title, and below it a block bar of what the storage bucket holds against its cap
@@ -138,14 +138,12 @@ Options, set on the plugin in a layout (all optional):
 
 | Option | Default | Meaning |
 |---|---|---|
-| `now_label` | `now` | Text for "changed less than a minute ago" |
 | `host_label` | (none) | Badge on the first row naming the machine |
 | `usage_file` | `~/.claude/cache/rate-limits.json` | Where the usage limits are read from |
 | `usage_title` | `claude` | Title of the usage section |
 | `extra_file` | `~/.claude/cache/extra-usage.json` | Where the usage credits are read from |
 | `openrouter_file` | `~/.claude/cache/openrouter-credits.json` | Where the OpenRouter balance is read from |
 | `backup_file` | `~/.claude/cache/backup-bucket.json` | Where the backup bucket's use is read from |
-| `day_names` | `Sun Mon Tue Wed Thu Fri Sat` | Weekday names for a reset more than a day away |
 
 ## The top bar
 

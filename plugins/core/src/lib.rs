@@ -604,14 +604,14 @@ pub struct ExtraUsage {
 }
 
 impl ExtraUsage {
-    /// What is left to spend, never below zero: `€16,27`. None until the count is set.
+    /// What is left to spend, never below zero: `€16.27`. None until the count is set.
     pub fn left_label(&self) -> Option<String> {
         let symbol = currency_symbol(&self.currency);
         self.remaining
             .map(|left| money(left.max(0), self.decimals, &symbol))
     }
 
-    /// What was spent this month: `€44,21`.
+    /// What was spent this month: `€44.21`.
     pub fn spent_label(&self) -> String {
         money(self.used, self.decimals, &currency_symbol(&self.currency))
     }
@@ -730,12 +730,12 @@ impl OpenRouterCredits {
         (self.total - self.used).max(0)
     }
 
-    /// What is left: `$9,78`.
+    /// What is left: `$9.78`.
     pub fn left_label(&self) -> String {
         money(self.left(), 2, "$")
     }
 
-    /// What was spent in all: `$41,22`.
+    /// What was spent in all: `$41.22`.
     pub fn spent_label(&self) -> String {
         money(self.used, 2, "$")
     }
@@ -876,15 +876,15 @@ fn currency_symbol(code: &str) -> String {
     }
 }
 
-/// An amount given in minor units, with a decimal comma, and no decimals when it is whole:
-/// `€13,72`, `€20`.
+/// An amount given in minor units, with a decimal point, and no decimals when it is whole:
+/// `€13.72`, `€20`.
 fn money(minor: i64, decimals: u32, symbol: &str) -> String {
     let unit = 10_i64.pow(decimals);
     let (whole, cents) = (minor / unit, minor % unit);
     if cents == 0 || decimals == 0 {
         format!("{symbol}{whole}")
     } else {
-        format!("{symbol}{whole},{cents:0width$}", width = decimals as usize)
+        format!("{symbol}{whole}.{cents:0width$}", width = decimals as usize)
     }
 }
 
@@ -1699,8 +1699,8 @@ mod tests {
         let extra = parse_extra_usage(json).unwrap();
         assert_eq!(extra.at, 1797456909);
         assert_eq!((extra.used, extra.remaining), (4421, Some(1627)));
-        assert_eq!(extra.left_label().as_deref(), Some("€16,27"));
-        assert_eq!(extra.spent_label(), "€44,21");
+        assert_eq!(extra.left_label().as_deref(), Some("€16.27"));
+        assert_eq!(extra.spent_label(), "€44.21");
         // Spent past the credits bought reads as nothing left.
         let past = json.replace(r#""remaining":1627"#, r#""remaining":-40"#);
         assert_eq!(
@@ -1876,8 +1876,8 @@ cpu1 300 0 75 3000 40 0 0 0 0 0
             r#"{"at":1797456909,"openrouter":{"total_credits":40,"total_usage":30.22035433}}"#;
         let credits = parse_openrouter(json).unwrap();
         assert_eq!((credits.total, credits.used), (4000, 3022));
-        assert_eq!(credits.left_label(), "$9,78");
-        assert_eq!(credits.spent_label(), "$30,22");
+        assert_eq!(credits.left_label(), "$9.78");
+        assert_eq!(credits.spent_label(), "$30.22");
         // Overspent reads as nothing left; no credits bought or no file: nothing to show.
         let over = json.replace("30.22035433", "41");
         assert_eq!(parse_openrouter(&over).unwrap().left_label(), "$0");
@@ -1887,8 +1887,8 @@ cpu1 300 0 75 3000 40 0 0 0 0 0
 
     #[test]
     fn money_keeps_cents_only_when_there_are_some() {
-        assert_eq!(money(1706, 2, "€"), "€17,06");
-        assert_eq!(money(5, 2, "€"), "€0,05");
+        assert_eq!(money(1706, 2, "€"), "€17.06");
+        assert_eq!(money(5, 2, "€"), "€0.05");
         assert_eq!(money(12000, 2, "€"), "€120");
         assert_eq!(money(42, 0, "¥"), "¥42");
         assert_eq!(currency_symbol("CHF"), "CHF ");
