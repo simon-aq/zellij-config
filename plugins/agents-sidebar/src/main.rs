@@ -197,17 +197,17 @@ fn paced_bar_line(
         u if u >= 50.0 => AMBER,
         _ => TAB,
     };
-    let used_cols = 1
-        + LABEL_COLS
-        + 1
-        + 10
-        + 1
-        + text_width(share).max(4)
-        + 2
-        + text_width(detail)
-        + extra.map_or(0, |(text, _)| 1 + text_width(text));
+    let mut used_cols =
+        1 + LABEL_COLS + 1 + 10 + 1 + text_width(share).max(4) + 2 + text_width(detail);
+    // The extra figure ends on the pane's right edge, so it reads down one column on every line
+    // that has one; it is left out when the line has no room for it and a space before it.
     let extra = extra
-        .map(|(text, colour)| format!(" {}", figure(text, colour)))
+        .filter(|(text, _)| used_cols + 1 + text_width(text) <= width)
+        .map(|(text, colour)| {
+            let pad = width - used_cols - text_width(text);
+            used_cols = width;
+            format!("{}{}", " ".repeat(pad), figure(text, colour))
+        })
         .unwrap_or_default();
     (
         format!(
@@ -1254,7 +1254,7 @@ cat "$f" 2>/dev/null"#;
                 // The week also shows the even pace it is measured against, green while under it.
                 match pace.filter(|_| label == "7d" && current) {
                     Some(pace) => {
-                        let target = format!("→{pace:.0}%");
+                        let target = format!("{pace:.0}%");
                         let colour = if used < pace { GREEN } else { DIM };
                         lines.push(paced_bar_line(
                             label,
@@ -1572,5 +1572,61 @@ cat "$f" 2>/dev/null"#;
                 Some((agent.pane_id, false)),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A line as the terminal shows it: without the colour sequences.
+    fn plain(line: &str) -> String {
+        let mut out = String::new();
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' {
+                for c in chars.by_ref() {
+                    if c == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn extra_figures_end_on_the_right_edge_and_never_overflow() {
+        let width = DETAIL_COL + 13;
+        let (week, week_cols) = paced_bar_line(
+            "7d",
+            25.0,
+            "25%",
+            "07:00 Fri",
+            Some(("29%", GREEN)),
+            Some(28.6),
+            width,
+        );
+        let (day, day_cols) =
+            paced_bar_line("1d", 0.0, "0%", "3/7", Some(("+25%", GREEN)), None, width);
+        assert_eq!((week_cols, day_cols), (width, width));
+        assert_eq!(text_width(&plain(&week)), width);
+        assert_eq!(text_width(&plain(&day)), width);
+        assert!(plain(&week).ends_with("07:00 Fri 29%"));
+        assert!(plain(&day).ends_with("3/7      +25%"));
+        // No room for the figure and a space before it: the line stays as it was without it.
+        let (tight, cols) = paced_bar_line(
+            "7d",
+            25.0,
+            "25%",
+            "07:00 Fri",
+            Some(("29%", GREEN)),
+            None,
+            width - 1,
+        );
+        assert!(plain(&tight).ends_with("07:00 Fri"));
+        assert_eq!(cols, width - 4);
     }
 }
