@@ -756,6 +756,66 @@ pub fn parse_openrouter(json: &str) -> Option<OpenRouterCredits> {
     })
 }
 
+/// The Perplexity Computer plan and credits, as a fetcher saved them, with when it saved them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PerplexityUsage {
+    pub at: i64,
+    pub plan: String,
+    /// The plan's weekly allowance: percent used, and when it resets (unix seconds).
+    pub week: Option<(f64, i64)>,
+    pub credits: Option<PerplexityCredits>,
+}
+
+/// Credits on top of the plan: what is left, how many there were, and when they end.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PerplexityCredits {
+    pub left: i64,
+    pub granted: i64,
+    pub ends_at: Option<i64>,
+}
+
+/// Reads the file the fetcher writes: `{"at": 1798311811, "perplexity": {"plan": "pro",
+/// "used_pct": 60, "resets_at": 1798912636, "credits": 1234.56, "granted": 2000,
+/// "credits_end": 1800982800}}`. None with neither an allowance nor credits.
+pub fn parse_perplexity(json: &str) -> Option<PerplexityUsage> {
+    let value: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
+    let usage = &value["perplexity"];
+    let week = usage["used_pct"].as_f64().zip(usage["resets_at"].as_i64());
+    let credits = usage["credits"].as_f64().map(|left| {
+        let left = left.max(0.0).floor() as i64;
+        PerplexityCredits {
+            left,
+            granted: (usage["granted"].as_f64().unwrap_or(0.0) as i64).max(left),
+            ends_at: usage["credits_end"].as_i64(),
+        }
+    });
+    if week.is_none() && credits.is_none() {
+        return None;
+    }
+    Some(PerplexityUsage {
+        at: value["at"].as_i64().unwrap_or(0),
+        plan: usage["plan"].as_str().unwrap_or("").to_owned(),
+        week,
+        credits,
+    })
+}
+
+/// A whole number with its thousands set apart: `1,234`.
+pub fn thousands(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut text = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    if n < 0 {
+        text.insert(0, '-');
+    }
+    text
+}
+
 /// A backup bucket's name, what is stored in it and the most it may hold, as a fetcher saved them,
 /// with when it saved them. Sizes in bytes, counted in decimal gigabytes as storage providers bill.
 #[derive(Clone, Debug, PartialEq)]
@@ -1881,6 +1941,30 @@ cpu1 300 0 75 3000 40 0 0 0 0 0
         );
         assert_eq!(short_stamp(951_782_400, 0), "02-29 00:00", "a leap day");
         assert_eq!(short_stamp(0, 0), "01-01 00:00");
+    }
+
+    #[test]
+    fn perplexity_shows_the_week_and_the_credits() {
+        let json = r#"{"at":1798311811,"perplexity":{"plan":"pro","used_pct":60,"resets_at":1798912636,"credits":1234.56,"granted":2000,"credits_end":1800982800}}"#;
+        let usage = parse_perplexity(json).unwrap();
+        assert_eq!(usage.plan, "pro");
+        assert_eq!(usage.week, Some((60.0, 1_798_912_636)));
+        let credits = usage.credits.unwrap();
+        assert_eq!((credits.left, credits.granted), (1234, 2000));
+        assert_eq!(credits.ends_at, Some(1_800_982_800));
+        // A plan with no credits still shows its week; neither, or no file: nothing to show.
+        let bare = r#"{"at":1,"perplexity":{"used_pct":5,"resets_at":9,"credits":null}}"#;
+        assert_eq!(parse_perplexity(bare).unwrap().credits, None);
+        assert_eq!(parse_perplexity(r#"{"at":1,"perplexity":{}}"#), None);
+        assert_eq!(parse_perplexity(""), None);
+    }
+
+    #[test]
+    fn thousands_are_set_apart() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(834), "834");
+        assert_eq!(thousands(1234), "1,234");
+        assert_eq!(thousands(1_234_567), "1,234,567");
     }
 
     #[test]

@@ -105,6 +105,11 @@ From the top: the spaces, each with its agents under it, then Claude's usage and
   side by side (`left $9.78 / $41.22`; the left in red under $5), read from `~/.claude/cache/openrouter-credits.json` (`{"at": <unix s>,
   "openrouter": {"total_credits": 50, "total_usage": 41.22}}`, as OpenRouter's credits endpoint
   gives it); same six-hour staleness
+- **perplexity**: the plan's name and its weekly allowance as a bar with when it resets, then the
+  credits on top of the plan (`left 1,234 of 2,000`, amber under 800, red under 400) and when they
+  end. Read from `~/.claude/cache/perplexity-usage.json` (`{"at": <unix s>, "perplexity": {"plan":
+  "pro", "used_pct": 60, "resets_at": <unix s>, "credits": 1234.56, "granted": 2000, "credits_end":
+  <unix s>}}`), which a fetcher of yours writes; same six-hour staleness
 - **backblaze backup**: the title, and below it a block bar of what the storage bucket holds against its cap
   (`used ▮▮▮▮▮▮▮▮▮▮ 103% 10.3/10G`; green, amber from 60%, red from 90%, past 100% when the cap
   is exceeded, which is when a provider refuses uploads), and under it `last 1a2bd37b 12-03 02:03`:
@@ -143,6 +148,7 @@ Options, set on the plugin in a layout (all optional):
 | `usage_title` | `claude` | Title of the usage section |
 | `extra_file` | `~/.claude/cache/extra-usage.json` | Where the usage credits are read from |
 | `openrouter_file` | `~/.claude/cache/openrouter-credits.json` | Where the OpenRouter balance is read from |
+| `perplexity_file` | `~/.claude/cache/perplexity-usage.json` | Where the Perplexity plan and credits are read from |
 | `backup_file` | `~/.claude/cache/backup-bucket.json` | Where the backup bucket's use is read from |
 
 ## The top bar

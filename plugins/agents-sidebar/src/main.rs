@@ -47,11 +47,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agents_core::{
     age, age_columns, clean_title, detail_rates, filled_blocks, group_by_session, layout_child,
     parse_argos, parse_backup, parse_breakdown, parse_child_records, parse_detail,
-    parse_extra_usage, parse_mirror_backup, parse_openrouter, parse_system, parse_usage,
-    parse_utc_offset, rate_label, reset_label, short_stamp, size_label, sort, spare_share,
-    status_note, system_meters, tab_name_from_title, text_width, time_left, tokens_label, truncate,
-    week_pace, Agent, BackupBucket, Breakdown, ChildRecord, Detail, ExtraUsage, MirrorBackup,
-    OpenRouterCredits, Rates, State, System, Usage, ARGOS_SCRIPT, SPINNER, SYSTEM_SCRIPT,
+    parse_extra_usage, parse_mirror_backup, parse_openrouter, parse_perplexity, parse_system,
+    parse_usage, parse_utc_offset, rate_label, reset_label, short_stamp, size_label, sort,
+    spare_share, status_note, system_meters, tab_name_from_title, text_width, thousands, time_left,
+    tokens_label, truncate, week_pace, Agent, BackupBucket, Breakdown, ChildRecord, Detail,
+    ExtraUsage, MirrorBackup, OpenRouterCredits, PerplexityUsage, Rates, State, System, Usage,
+    ARGOS_SCRIPT, SPINNER, SYSTEM_SCRIPT,
 };
 use zellij_tile::prelude::*;
 
@@ -84,6 +85,8 @@ const USAGE_SECS: u64 = 20;
 const BREAKDOWN_STALE_SECS: i64 = 3600;
 /// Age after which the credits file is too old to show: its fetcher has stopped.
 const EXTRA_STALE_SECS: i64 = 6 * 3600;
+/// Perplexity credits left under which the figure turns red (amber under twice that).
+const PERPLEXITY_LOW_CREDITS: i64 = 400;
 /// Hours after which the backup bucket's reading is flagged as old (the fetcher runs hourly).
 const BACKUP_STALE_HOURS: i64 = 3;
 /// Age after which the newest backup counts as missed: a nightly run, and a day's slack.
@@ -523,6 +526,9 @@ struct Sidebar {
     /// The OpenRouter balance as last read.
     openrouter: Option<OpenRouterCredits>,
     openrouter_file: String,
+    /// The Perplexity plan and credits as last read.
+    perplexity: Option<PerplexityUsage>,
+    perplexity_file: String,
     /// The backup bucket's use against its cap as last read.
     backup: Option<BackupBucket>,
     /// The copy of the backup on the workstation, from the same file.
@@ -583,6 +589,10 @@ impl ZellijPlugin for Sidebar {
         self.extra_file = configuration.get("extra_file").cloned().unwrap_or_default();
         self.openrouter_file = configuration
             .get("openrouter_file")
+            .cloned()
+            .unwrap_or_default();
+        self.perplexity_file = configuration
+            .get("perplexity_file")
             .cloned()
             .unwrap_or_default();
         self.backup_file = configuration
@@ -713,6 +723,14 @@ impl ZellijPlugin for Sidebar {
                 let credits = parse_openrouter(&String::from_utf8_lossy(&stdout));
                 let changed = credits != self.openrouter;
                 self.openrouter = credits;
+                changed
+            }
+            Event::RunCommandResult(_, stdout, _, context)
+                if context.contains_key("perplexity") =>
+            {
+                let usage = parse_perplexity(&String::from_utf8_lossy(&stdout));
+                let changed = usage != self.perplexity;
+                self.perplexity = usage;
                 changed
             }
             Event::RunCommandResult(_, stdout, _, context) if context.contains_key("backup") => {
@@ -1212,6 +1230,16 @@ cat "$f" 2>/dev/null"#;
             &[
                 "sh",
                 "-c",
+                r#"cat "${1:-$HOME/.claude/cache/perplexity-usage.json}" 2>/dev/null"#,
+                "sh",
+                &self.perplexity_file,
+            ],
+            BTreeMap::from([("perplexity".to_owned(), String::new())]),
+        );
+        run_command(
+            &[
+                "sh",
+                "-c",
                 r#"cat "${1:-$HOME/.claude/cache/backup-bucket.json}" 2>/dev/null"#,
                 "sh",
                 &self.backup_file,
@@ -1362,6 +1390,37 @@ cat "$f" 2>/dev/null"#;
                 &credits.spent_label(),
                 width,
             ));
+            lines.push((String::new(), 0));
+        }
+        let perplexity = self
+            .perplexity
+            .as_ref()
+            .filter(|usage| now - usage.at < EXTRA_STALE_SECS);
+        if let Some(usage) = perplexity {
+            let title = format!("perplexity {}", usage.plan);
+            lines.push(section_title(title.trim_end(), None, width));
+            if let Some((used, resets_at)) = usage.week {
+                // A week that has already reset shows no share until the fetcher reads the new one.
+                let (used, share) = if now < resets_at {
+                    (used, format!("{used:.0}%"))
+                } else {
+                    (0.0, "--%".to_owned())
+                };
+                let reset = reset_label(resets_at, now, self.utc_offset, &self.day_names);
+                lines.push(bar_line("7d", used, &share, &reset, width));
+            }
+            if let Some(credits) = &usage.credits {
+                lines.push(balance_line(
+                    &thousands(credits.left),
+                    left_colour(Some(credits.left), PERPLEXITY_LOW_CREDITS),
+                    &format!("of {}", thousands(credits.granted)),
+                    width,
+                ));
+                if let Some(ends_at) = credits.ends_at {
+                    let ends = short_stamp(ends_at, self.utc_offset);
+                    lines.push(edge_aligned_line("ends", "", &ends, DIM, width));
+                }
+            }
             lines.push((String::new(), 0));
         }
         if let Some(backup) = &self.backup {
